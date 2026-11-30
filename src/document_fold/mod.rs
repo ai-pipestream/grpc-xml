@@ -1103,6 +1103,15 @@ impl DocumentFold {
                 uri: item.text.clone(),
                 ..doc::ImageRef::default()
             }),
+            prov: item
+                .page_no
+                .map(|p| {
+                    vec![doc::ProvenanceItem {
+                        page_no: int(p),
+                        ..doc::ProvenanceItem::default()
+                    }]
+                })
+                .unwrap_or_default(),
             // The path, the dialect's role and the element id ride on the
             // item's XML locator, beside the collector stamp.
             source,
@@ -1633,17 +1642,23 @@ fn provenance(item: &pb::TextItem) -> Vec<doc::ProvenanceItem> {
         }));
         return prov;
     }
-    let (Some(start), Some(end)) = (item.byte_start, item.byte_end) else {
-        return Vec::new();
-    };
-    vec![doc::ProvenanceItem {
-        // Zero, and honestly so: an XML document has no pages, and the byte
-        // range is the coordinate this item actually has.
-        page_no: 0,
-        byte_range: Some(doc::ByteSpan { start, end }),
-        charspan,
-        ..doc::ProvenanceItem::default()
-    }]
+    if let (Some(start), Some(end)) = (item.byte_start, item.byte_end) {
+        return vec![doc::ProvenanceItem {
+            page_no: item.page_no.map_or(0, int),
+            byte_range: Some(doc::ByteSpan { start, end }),
+            charspan,
+            ..doc::ProvenanceItem::default()
+        }];
+    }
+    item.page_no
+        .map(|page_no| {
+            vec![doc::ProvenanceItem {
+                page_no: int(page_no),
+                charspan,
+                ..doc::ProvenanceItem::default()
+            }]
+        })
+        .unwrap_or_default()
 }
 
 /// One wire box as the Document plane's own. hOCR states coordinates in

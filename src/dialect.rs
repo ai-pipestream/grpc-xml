@@ -83,6 +83,8 @@ pub enum Action {
     /// Open a table: emit `TableStart`, then a `TableRow` per source row,
     /// then `TableEnd`.
     Table,
+    /// Advance to the next 1-based `DocLang` page (`<page_break/>`).
+    PageBreak,
     /// Read this element's subtree as one structured metadata record and
     /// emit it as a `MetaItem`. Skipped, with a warning, unless the caller
     /// set `ParseOptions.emit_source_metadata`.
@@ -770,6 +772,14 @@ fn doclang(ctx: &ElementCtx<'_>) -> Action {
             role: "picture".to_owned(),
             attr: "uri",
         }),
+        "src" if matches!(ctx.ancestors.innermost(), Some("picture" | "figure")) => {
+            Action::AttrText(AttrText {
+                label: pb::XmlItemLabel::Picture,
+                role: "picture".to_owned(),
+                attr: "uri",
+            })
+        }
+        "page_break" | "page-break" => Action::PageBreak,
         "table" => Action::Table,
         "metadata" | "provenance" => Action::Skip,
         _ => Action::Descend,

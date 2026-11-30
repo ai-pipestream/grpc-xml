@@ -28,6 +28,7 @@ use quick_xml::events::attributes::Attribute as XmlAttribute;
 use quick_xml::reader::NsReader;
 
 use crate::dialect::{self, Attrs};
+use crate::document_fold::DocumentFold;
 use crate::proto::v1 as pb;
 use crate::sniff::{self, Dialect};
 
@@ -133,6 +134,8 @@ pub struct ParseConfig {
     /// document. The private `repair` module documents what that covers and
     /// why it cannot weaken the security policy.
     pub repair_unescaped_text: bool,
+    /// Fold the parse events into a `Document` and emit it ahead of `Status`.
+    pub emit_document: bool,
 }
 
 /// Shared view of how much input the parse has taken and whether the byte cap
@@ -281,6 +284,47 @@ pub fn parse<R: BufRead>(
     let head = peek_bytes(&mut reader, input, 4)?;
     let magic = crate::archive::sniff_magic(&head);
     let reader = io::Cursor::new(head).chain(reader);
+    if let Some(crate::archive::ArchiveKind::Zip) = magic {
+        return match config.dialect {
+            None => crate::archive::parse(
+                crate::archive::ArchiveKind::Zip,
+                reader,
+                config,
+                input,
+                emit,
+                false,
+            ),
+            Some(Dialect::Dclx) => crate::archive::parse(
+                crate::archive::ArchiveKind::Zip,
+                reader,
+                config,
+                input,
+                emit,
+                true,
+            ),
+            Some(requested) => Err(ParseError::Ambiguous(format!(
+                "the request states dialect {} but the payload begins with ZIP archive magic, \
+                 which means dclx; omit the dialect or state the one the payload is",
+                requested.model(),
+            ))),
+        };
+    }
+    let mut fold = config.emit_document.then(DocumentFold::new);
+    let mut emit_folded = |event: pb::ParseXmlResponse| {
+        if let Some(fold) = fold.as_mut() {
+            fold.consume(&event);
+            if matches!(event.event, Some(pb::parse_xml_response::Event::Status(_))) {
+                let doc_event = pb::ParseXmlResponse {
+                    event: Some(pb::parse_xml_response::Event::Document(fold.take())),
+                };
+                if !emit(doc_event) {
+                    return false;
+                }
+            }
+        }
+        emit(event)
+    };
+    let emit: EmitFn<'_> = &mut emit_folded;
     match magic {
         Some(archive) => match config.dialect {
             None => crate::archive::parse(archive, reader, config, input, emit, false),
@@ -350,6 +394,20 @@ pub(crate) fn parse_xml<R: BufRead>(
     emit: EmitFn<'_>,
     forced: Option<(Dialect, sniff::Evidence)>,
 ) -> Result<Dialect, ParseError> {
+    parse_xml_paged(reader, config, input, emit, forced, false)
+}
+
+/// Like [`parse_xml`], seeding 1-based page tracking from the start of the
+/// document when `paged` is set (`.dclx` archives with `pages/` or
+/// `<page_break/>`).
+pub(crate) fn parse_xml_paged<R: BufRead>(
+    reader: R,
+    config: &ParseConfig,
+    input: &InputStats,
+    emit: EmitFn<'_>,
+    forced: Option<(Dialect, sniff::Evidence)>,
+    paged: bool,
+) -> Result<Dialect, ParseError> {
     let started = std::time::Instant::now();
     let decoded = decoding_reader(reader, input)?;
     if config.repair_unescaped_text {
@@ -358,13 +416,23 @@ pub(crate) fn parse_xml<R: BufRead>(
         // repairs.
         let tally = RepairTally::default();
         let repaired = RepairReader::new(decoded, tally.clone());
-        drive(repaired, config, input, emit, forced, started, Some(tally))
+        drive(
+            repaired,
+            config,
+            input,
+            emit,
+            forced,
+            started,
+            Some(tally),
+            paged,
+        )
     } else {
-        drive(decoded, config, input, emit, forced, started, None)
+        drive(decoded, config, input, emit, forced, started, None, paged)
     }
 }
 
 /// Run the driver over a byte source that is ready to parse.
+#[allow(clippy::too_many_arguments)]
 fn drive<R: BufRead>(
     source: R,
     config: &ParseConfig,
@@ -373,6 +441,7 @@ fn drive<R: BufRead>(
     forced: Option<(Dialect, sniff::Evidence)>,
     started: Instant,
     repairs: Option<RepairTally>,
+    paged: bool,
 ) -> Result<Dialect, ParseError> {
     let mut xml = NsReader::from_reader(source);
     // A bare `&` is read back as text rather than refused, but only when the
@@ -411,6 +480,7 @@ fn drive<R: BufRead>(
         contexts: HashMap::new(),
         units: HashMap::new(),
         repairs,
+        doclang_page: paged.then_some(1),
     };
     driver.run()
 }
@@ -630,6 +700,8 @@ struct Driver<'a, R: BufRead> {
     units: HashMap<String, pb::XbrlUnit>,
     /// Repairs made to the input, when the caller opted in to them.
     repairs: Option<RepairTally>,
+    /// Current 1-based page in a paged `DocLang` / `.dclx` parse.
+    doclang_page: Option<u32>,
 }
 
 /// Marker an `io::Error` carries when the byte cap tripped.

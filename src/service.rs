@@ -34,7 +34,6 @@ use tokio::time::Sleep;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::document_fold::DocumentFold;
 use crate::metrics::Metrics;
 use crate::parse::{self, CAP_MARKER, InputStats, ParseConfig, ParseError};
 use crate::proto::v1 as pb;
@@ -258,11 +257,11 @@ impl XmlParseService for XmlGrpc {
             include_attributes: options.include_attributes,
             taxonomy_supplied: !options.taxonomy.is_empty(),
             repair_unescaped_text: options.repair_unescaped_text,
+            emit_document: options.emit_document,
         };
         let limit = self.resolve_cap(options.max_document_mib);
         let mut stats = InputStats::with_limit(limit);
         stats.deadline = deadline;
-        let emit_document = options.emit_document;
 
         self.metrics.parses_started.fetch_add(1, Ordering::Relaxed);
 
@@ -294,15 +293,7 @@ impl XmlParseService for XmlGrpc {
             // async wrapper, so it is moved into the blocking closure.
             let joined = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                run_parse(
-                    &handle,
-                    chunk_rx,
-                    &queue,
-                    &config,
-                    &stats,
-                    &metrics,
-                    emit_document,
-                );
+                run_parse(&handle, chunk_rx, &queue, &config, &stats, &metrics);
             })
             .await;
             match joined {
@@ -363,38 +354,20 @@ fn run_parse(
     config: &ParseConfig,
     stats: &InputStats,
     metrics: &Metrics,
-    emit_document: bool,
 ) {
     let reader =
         io::BufReader::with_capacity(64 * 1024, ChannelReader::new(chunk_rx, stats.clone()));
     let mut events = 0u64;
     let mut stalled = false;
-    let mut fold = emit_document.then(DocumentFold::new);
-    let mut deliver = |event: pb::ParseXmlResponse| match queue.deliver(handle, event) {
-        Delivery::Sent => true,
-        Delivery::Stalled => {
-            stalled = true;
-            false
-        }
-        Delivery::Gone => false,
-    };
     let mut emit = |event: pb::ParseXmlResponse| {
-        if let Some(fold) = fold.as_mut() {
-            fold.consume(&event);
-            // The trailer is the fold's cue that the stream is complete: it
-            // has now seen every event, so the Document goes out here, ahead
-            // of the trailer that is still the last event of the stream.
-            if matches!(event.event, Some(pb::parse_xml_response::Event::Status(_))) {
-                let document = pb::ParseXmlResponse {
-                    event: Some(pb::parse_xml_response::Event::Document(fold.take())),
-                };
-                if !deliver(document) {
-                    return false;
-                }
-                events += 1;
+        let sent = match queue.deliver(handle, event) {
+            Delivery::Sent => true,
+            Delivery::Stalled => {
+                stalled = true;
+                false
             }
-        }
-        let sent = deliver(event);
+            Delivery::Gone => false,
+        };
         if sent {
             events += 1;
         }

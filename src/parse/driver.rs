@@ -141,6 +141,9 @@ impl<R: BufRead> Driver<'_, R> {
                         language: attrs.get("lang").map(str::to_owned),
                     };
                     self.send(pb::parse_xml_response::Event::Info(info))?;
+                    if self.doclang_page == Some(1) {
+                        self.emit_doclang_page(1)?;
+                    }
                     return Ok(());
                 }
             }
@@ -322,6 +325,18 @@ impl<R: BufRead> Driver<'_, R> {
             Action::Table => {
                 self.push_frame(local, qname);
                 self.begin_table(attrs)?;
+            }
+            Action::PageBreak => {
+                self.flush_pending_caption()?;
+                let next = match self.doclang_page {
+                    Some(current) => current.saturating_add(1),
+                    None => {
+                        self.emit_doclang_page(1)?;
+                        2
+                    }
+                };
+                self.emit_doclang_page(next)?;
+                self.skip_subtree(local, qname)?;
             }
             Action::Caption => {
                 self.push_frame(local, qname);
@@ -1185,7 +1200,28 @@ impl<R: BufRead> Driver<'_, R> {
         super::record_warning(&mut self.warnings, code, message);
     }
 
-    pub(super) fn send(&mut self, event: pb::parse_xml_response::Event) -> Result<(), ParseError> {
+    pub(super) fn emit_doclang_page(&mut self, page_no: u32) -> Result<(), ParseError> {
+        self.doclang_page = Some(page_no);
+        self.counts.pages += 1;
+        self.send(pb::parse_xml_response::Event::Page(pb::Page {
+            page_no,
+            width: None,
+            height: None,
+            unit: String::new(),
+            member: None,
+            source: Some(self.source.clone()),
+        }))
+    }
+
+    pub(super) fn send(
+        &mut self,
+        mut event: pb::parse_xml_response::Event,
+    ) -> Result<(), ParseError> {
+        if let pb::parse_xml_response::Event::TextItem(item) = &mut event
+            && item.page_no.is_none()
+        {
+            item.page_no = self.doclang_page;
+        }
         if (self.emit)(pb::ParseXmlResponse { event: Some(event) }) {
             Ok(())
         } else {

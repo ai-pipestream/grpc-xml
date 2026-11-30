@@ -34,6 +34,7 @@
 //! walks the manifest-plus-pages shape.
 
 mod dclx;
+mod dclx_images;
 mod mets;
 
 use std::io::{self, BufRead, Read};
