@@ -354,6 +354,7 @@ fn parse_date_parts(value: &str) -> Option<pb::MetaDate> {
         month,
         day,
         iso_date: (month.is_some() && day.is_some()).then(|| value.trim().to_owned()),
+        kind_enum: Some(pb::MetaDateKind::Pub as i32),
     })
 }
 
@@ -554,11 +555,17 @@ impl ManifestWalk {
                 Some(date) => pb::meta_item::Value::Date(date),
                 None => descriptive(&open, value),
             },
-            "identifier" => pb::meta_item::Value::Identifier(pb::MetaIdentifier {
-                kind: open.kind.unwrap_or_else(|| "identifier".to_owned()),
-                value,
-                scope: None,
-            }),
+            "identifier" => {
+                let kind = open.kind.unwrap_or_else(|| "identifier".to_owned());
+                let kind_enum = crate::parse::meta::meta_identifier_kind(&kind.to_ascii_lowercase())
+                    .map(|typed| typed as i32);
+                pb::meta_item::Value::Identifier(pb::MetaIdentifier {
+                    kind,
+                    value,
+                    scope: None,
+                    kind_enum,
+                })
+            }
             "rights" => pb::meta_item::Value::License(pb::MetaLicense {
                 type_uri: None,
                 statement: Some(value),

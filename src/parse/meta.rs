@@ -283,6 +283,38 @@ fn decode(shape: &MetaShape, tree: &MetaTree) -> pb::meta_item::Value {
     }
 }
 
+/// Maps a lower-cased date kind string to the typed MetaDateKind enum.
+pub(crate) fn meta_date_kind(kind: &str) -> Option<pb::MetaDateKind> {
+    match kind {
+        "pub" => Some(pb::MetaDateKind::Pub),
+        "epub" => Some(pb::MetaDateKind::Epub),
+        "ppub" => Some(pb::MetaDateKind::Ppub),
+        "collection" => Some(pb::MetaDateKind::Collection),
+        "epub-ppub" => Some(pb::MetaDateKind::EpubPpub),
+        "received" => Some(pb::MetaDateKind::Received),
+        "accepted" => Some(pb::MetaDateKind::Accepted),
+        "rev-recd" => Some(pb::MetaDateKind::RevRecd),
+        "revised" => Some(pb::MetaDateKind::Revised),
+        "corrected" => Some(pb::MetaDateKind::Corrected),
+        "updated" => Some(pb::MetaDateKind::Updated),
+        _ => None,
+    }
+}
+
+/// Maps a lower-cased identifier scheme string to the typed MetaIdentifierKind enum.
+pub(crate) fn meta_identifier_kind(kind: &str) -> Option<pb::MetaIdentifierKind> {
+    match kind {
+        "doi" => Some(pb::MetaIdentifierKind::Doi),
+        "pmid" => Some(pb::MetaIdentifierKind::Pmid),
+        "issn" => Some(pb::MetaIdentifierKind::Issn),
+        "publisher-id" => Some(pb::MetaIdentifierKind::PublisherId),
+        "nlm-ta" => Some(pb::MetaIdentifierKind::NlmTa),
+        "pmc" => Some(pb::MetaIdentifierKind::Pmc),
+        "isbn" => Some(pb::MetaIdentifierKind::Isbn),
+        _ => None,
+    }
+}
+
 /// A publication or history date.
 ///
 /// The parts are reported as the source states them; `iso_date` is filled
@@ -297,6 +329,7 @@ fn date(tree: &MetaTree) -> pb::MetaDate {
         .or_else(|| tree.attrs.get("type"))
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let kind_enum = meta_date_kind(&kind).map(|value| value as i32);
     let year = tree.leaf("year").and_then(|v| v.parse().ok());
     let month = tree.leaf("month").and_then(|v| v.parse().ok());
     let day = tree.leaf("day").and_then(|v| v.parse().ok());
@@ -314,6 +347,7 @@ fn date(tree: &MetaTree) -> pb::MetaDate {
         month,
         day,
         iso_date,
+        kind_enum,
     }
 }
 
@@ -325,10 +359,12 @@ fn identifier(default_kind: &str, tree: &MetaTree) -> pb::MetaIdentifier {
         .or_else(|| tree.attrs.get("pub-id-type"))
         .unwrap_or(default_kind)
         .to_ascii_lowercase();
+    let kind_enum = meta_identifier_kind(&kind).map(|value| value as i32);
     pb::MetaIdentifier {
         kind,
         value: tree.text.clone(),
         scope: tree.attrs.get("pub-type").map(str::to_owned),
+        kind_enum,
     }
 }
 

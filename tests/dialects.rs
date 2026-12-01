@@ -480,6 +480,7 @@ async fn jats_dates_licences_and_funding_are_decoded_rather_than_dropped() {
         })
         .collect();
     let published = dates.iter().find(|d| d.kind == "epub").expect("a pub-date");
+    assert_eq!(published.kind_enum, Some(pb::MetaDateKind::Epub as i32));
     assert_eq!((published.year, published.month), (Some(2026), Some(2)));
     assert_eq!(
         published.iso_date, None,
@@ -489,6 +490,7 @@ async fn jats_dates_licences_and_funding_are_decoded_rather_than_dropped() {
         .iter()
         .find(|d| d.kind == "revised")
         .expect("a history date");
+    assert_eq!(revised.kind_enum, Some(pb::MetaDateKind::Revised as i32));
     assert_eq!(revised.iso_date.as_deref(), Some("2026-03-04"));
 
     let license = items
@@ -521,23 +523,23 @@ async fn jats_dates_licences_and_funding_are_decoded_rather_than_dropped() {
     );
     assert_eq!(funding.award_id.as_deref(), Some("NSF-1234567"));
 
-    let identifiers: Vec<(&str, &str)> = items
+    let identifier_items: Vec<&pb::MetaIdentifier> = items
         .iter()
         .filter_map(|i| match i.value.as_ref() {
-            Some(pb::meta_item::Value::Identifier(id)) => {
-                Some((id.kind.as_str(), id.value.as_str()))
-            }
+            Some(pb::meta_item::Value::Identifier(id)) => Some(id),
             _ => None,
         })
         .collect();
-    assert!(
-        identifiers.contains(&("issn", "1234-5678")),
-        "{identifiers:?}"
-    );
-    assert!(
-        identifiers.contains(&("nlm-ta", "J Stream Parse")),
-        "the source names the scheme in journal-id-type: {identifiers:?}"
-    );
+    let issn = identifier_items
+        .iter()
+        .find(|id| id.kind == "issn" && id.value == "1234-5678")
+        .expect("issn identifier");
+    assert_eq!(issn.kind_enum, Some(pb::MetaIdentifierKind::Issn as i32));
+    let nlm = identifier_items
+        .iter()
+        .find(|id| id.kind == "nlm-ta" && id.value == "J Stream Parse")
+        .expect("the source names the scheme in journal-id-type");
+    assert_eq!(nlm.kind_enum, Some(pb::MetaIdentifierKind::NlmTa as i32));
 
     let subject = items
         .iter()

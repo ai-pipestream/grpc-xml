@@ -35,7 +35,7 @@ use crate::sniff::{self, Dialect};
 mod driver;
 mod encoding;
 mod island;
-mod meta;
+pub(crate) mod meta;
 mod repair;
 mod table;
 mod xbrl;

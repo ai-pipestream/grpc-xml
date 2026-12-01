@@ -329,12 +329,14 @@ impl DocumentFold {
                 if identifier.value.is_empty() {
                     return;
                 }
+                let scheme = identifier_scheme(identifier.kind_enum, &identifier.kind);
                 self.source_meta.identifiers.push(doc::Identifier {
                     kind: identifier.kind.clone(),
                     value: identifier.value.clone(),
                     scope: identifier.scope.clone(),
                     // The XML wire has no element id for an identifier.
                     id: None,
+                    scheme,
                 });
             }
             Some(pb::meta_item::Value::Classification(classification)) => {
@@ -524,8 +526,15 @@ impl DocumentFold {
         };
         let civil = civil_of(date);
         let instant = timestamp_of(date);
-        match date.kind.as_str() {
-            "" | "pub" | "epub" | "ppub" | "collection" | "epub-ppub" => {
+        let typed = date.kind_enum.and_then(|v| pb::MetaDateKind::try_from(v).ok());
+        match typed {
+            Some(
+                pb::MetaDateKind::Pub
+                | pb::MetaDateKind::Epub
+                | pb::MetaDateKind::Ppub
+                | pb::MetaDateKind::Collection
+                | pb::MetaDateKind::EpubPpub,
+            ) => {
                 if self.source_meta.created_raw.is_none() {
                     self.source_meta.created_raw = Some(written);
                     self.source_meta.created_civil = civil;
@@ -533,12 +542,33 @@ impl DocumentFold {
                 }
                 return;
             }
-            "rev-recd" | "revised" | "corrected" | "updated" => {
+            Some(
+                pb::MetaDateKind::RevRecd
+                | pb::MetaDateKind::Revised
+                | pb::MetaDateKind::Corrected
+                | pb::MetaDateKind::Updated,
+            ) => {
                 self.source_meta.modified_raw = Some(written.clone());
                 self.source_meta.modified_civil = civil;
                 self.source_meta.modified = instant;
             }
-            _ => {}
+            Some(_) => {}
+            None => match date.kind.as_str() {
+                "" | "pub" | "epub" | "ppub" | "collection" | "epub-ppub" => {
+                    if self.source_meta.created_raw.is_none() {
+                        self.source_meta.created_raw = Some(written);
+                        self.source_meta.created_civil = civil;
+                        self.source_meta.created = instant;
+                    }
+                    return;
+                }
+                "rev-recd" | "revised" | "corrected" | "updated" => {
+                    self.source_meta.modified_raw = Some(written.clone());
+                    self.source_meta.modified_civil = civil;
+                    self.source_meta.modified = instant;
+                }
+                _ => {}
+            },
         }
         // Every dated event that is not the publication itself is part of
         // the document's history (received, accepted, a revision), in the
@@ -1714,6 +1744,27 @@ fn timestamp_of(date: &pb::MetaDate) -> Option<prost_types::Timestamp> {
     })
 }
 
+/// Maps an XML identifier kind (typed enum or legacy raw spelling) to the
+/// closed `document.v1.IdentifierScheme` vocabulary when one matches.
+fn identifier_scheme(kind_enum: Option<i32>, raw: &str) -> Option<i32> {
+    if let Some(typed) = kind_enum.and_then(|value| pb::MetaIdentifierKind::try_from(value).ok()) {
+        return match typed {
+            pb::MetaIdentifierKind::Doi => Some(doc::IdentifierScheme::Doi as i32),
+            pb::MetaIdentifierKind::Pmid => Some(doc::IdentifierScheme::Pmid as i32),
+            pb::MetaIdentifierKind::Issn => Some(doc::IdentifierScheme::Issn as i32),
+            pb::MetaIdentifierKind::PublisherId => Some(doc::IdentifierScheme::PublisherId as i32),
+            _ => None,
+        };
+    }
+    match raw {
+        "doi" => Some(doc::IdentifierScheme::Doi as i32),
+        "pmid" => Some(doc::IdentifierScheme::Pmid as i32),
+        "issn" => Some(doc::IdentifierScheme::Issn as i32),
+        "publisher-id" => Some(doc::IdentifierScheme::PublisherId as i32),
+        _ => None,
+    }
+}
+
 /// Days from the Unix epoch to a proleptic Gregorian calendar date.
 ///
 /// Howard Hinnant's `days_from_civil`, shifted to the epoch. It is here
@@ -2689,6 +2740,7 @@ mod tests {
             month: Some(2),
             day: None,
             iso_date: None,
+            kind_enum: Some(pb::MetaDateKind::Epub as i32),
         };
         assert_eq!(iso_date(&partial).as_deref(), Some("2026-02"));
         assert!(timestamp_of(&partial).is_none());
@@ -2730,5 +2782,22 @@ mod tests {
         assert_eq!(period_text(Some(&duration)), "2026-01-01/2026-12-31");
         assert_eq!(period_text(Some(&forever)), "forever");
         assert_eq!(period_text(None), "");
+    }
+
+    #[test]
+    fn meta_identifier_maps_closed_document_schemes_and_leaves_others_unset() {
+        assert_eq!(
+            identifier_scheme(Some(pb::MetaIdentifierKind::Doi as i32), "doi"),
+            Some(doc::IdentifierScheme::Doi as i32)
+        );
+        assert_eq!(
+            identifier_scheme(Some(pb::MetaIdentifierKind::PublisherId as i32), "publisher-id"),
+            Some(doc::IdentifierScheme::PublisherId as i32)
+        );
+        assert_eq!(
+            identifier_scheme(Some(pb::MetaIdentifierKind::NlmTa as i32), "nlm-ta"),
+            None
+        );
+        assert_eq!(identifier_scheme(None, "custom-id"), None);
     }
 }

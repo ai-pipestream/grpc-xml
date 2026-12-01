@@ -963,6 +963,54 @@ message XbrlNote {
   CollectorSource source = 8;
 }
 
+// MetaDateKind classifies well-known publication and history date roles.
+enum MetaDateKind {
+  // Date kind unspecified or not in the closed set; see `kind` for raw spelling.
+  META_DATE_KIND_UNSPECIFIED = 0;
+  // General publication date (`pub`).
+  META_DATE_KIND_PUB = 1;
+  // Electronic publication date (`epub`).
+  META_DATE_KIND_EPUB = 2;
+  // Print publication date (`ppub`).
+  META_DATE_KIND_PPUB = 3;
+  // Collection date (`collection`).
+  META_DATE_KIND_COLLECTION = 4;
+  // Combined electronic/print publication date (`epub-ppub`).
+  META_DATE_KIND_EPUB_PPUB = 5;
+  // Manuscript received date (`received`).
+  META_DATE_KIND_RECEIVED = 6;
+  // Manuscript accepted date (`accepted`).
+  META_DATE_KIND_ACCEPTED = 7;
+  // Revised manuscript received date (`rev-recd`).
+  META_DATE_KIND_REV_RECD = 8;
+  // Revised date (`revised`).
+  META_DATE_KIND_REVISED = 9;
+  // Corrected date (`corrected`).
+  META_DATE_KIND_CORRECTED = 10;
+  // Updated date (`updated`).
+  META_DATE_KIND_UPDATED = 11;
+}
+
+// MetaIdentifierKind classifies well-known bibliographic identifier schemes.
+enum MetaIdentifierKind {
+  // Identifier scheme unspecified or not in the closed set; see `kind` for raw spelling.
+  META_IDENTIFIER_KIND_UNSPECIFIED = 0;
+  // Digital Object Identifier (`doi`).
+  META_IDENTIFIER_KIND_DOI = 1;
+  // PubMed identifier (`pmid`).
+  META_IDENTIFIER_KIND_PMID = 2;
+  // International Standard Serial Number (`issn`).
+  META_IDENTIFIER_KIND_ISSN = 3;
+  // Publisher-assigned identifier (`publisher-id`).
+  META_IDENTIFIER_KIND_PUBLISHER_ID = 4;
+  // NLM Title Abbreviation (`nlm-ta`).
+  META_IDENTIFIER_KIND_NLM_TA = 5;
+  // PubMed Central identifier (`pmc`).
+  META_IDENTIFIER_KIND_PMC = 6;
+  // International Standard Book Number (`isbn`).
+  META_IDENTIFIER_KIND_ISBN = 7;
+}
+
 // MetaDate is one date the document declares about itself.
 //
 // The parts are kept as the source wrote them, because a JATS `pub-date`
@@ -971,7 +1019,8 @@ message XbrlNote {
 message MetaDate {
   // The source's own name for the date, lower-cased: `epub`, `ppub`,
   // `collection` from a JATS `pub-date/@pub-type`, `received` or
-  // `accepted` from a `history/date/@date-type`.
+  // `accepted` from a `history/date/@date-type`. Raw companion; prefer
+  // `kind_enum` when set.
   string kind = 1;
 
   // Calendar year.
@@ -986,13 +1035,16 @@ message MetaDate {
   // The date as an ISO 8601 calendar date, set only when the source states
   // all three parts or writes the date out itself (`@iso-8601-date`).
   optional string iso_date = 5;
+
+  // Typed date kind when known; unset when unknown (`kind` holds raw).
+  optional MetaDateKind kind_enum = 6;
 }
 
 // MetaIdentifier is one identifier of the document or of the work that
 // contains it.
 message MetaIdentifier {
   // The identifier scheme, as the source names it: `doi`, `pmid`, `issn`,
-  // `publisher-id`, `nlm-ta`.
+  // `publisher-id`, `nlm-ta`. Raw companion; prefer `kind_enum` when set.
   string kind = 1;
 
   // The identifier itself.
@@ -1001,6 +1053,9 @@ message MetaIdentifier {
   // What the identifier identifies, when the source distinguishes: `ppub`
   // or `epub` for an ISSN, `journal` for a journal identifier.
   optional string scope = 3;
+
+  // Typed identifier scheme when known; unset when unknown (`kind` holds raw).
+  optional MetaIdentifierKind kind_enum = 4;
 }
 
 // MetaClassification is one classification code assigned to the document.
