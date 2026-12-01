@@ -55,13 +55,11 @@ impl<R: BufRead> Driver<'_, R> {
                 }
                 Step::DocType(body) => {
                     doctype = security::parse_doctype(&body);
-                    match security::check_doctype(&doctype) {
-                        Ok(()) => {}
-                        // Both refusals are the caller's document asking for
-                        // something the policy does not do, and both carry
-                        // their own explanation.
-                        Err(refusal) => return Err(ParseError::Refused(refusal.to_string())),
-                    }
+                    // Both refusals are the caller's document asking for
+                    // something the policy does not do, and both carry their
+                    // own explanation.
+                    security::check_doctype(&doctype)
+                        .map_err(|refusal| ParseError::Refused(refusal.to_string()))?;
                     if doctype.system_id.is_some() || doctype.public_id.is_some() {
                         self.warn(
                             pb::WarningCode::ExternalIdIgnored,
@@ -328,12 +326,11 @@ impl<R: BufRead> Driver<'_, R> {
             }
             Action::PageBreak => {
                 self.flush_pending_caption()?;
-                let next = match self.doclang_page {
-                    Some(current) => current.saturating_add(1),
-                    None => {
-                        self.emit_doclang_page(1)?;
-                        2
-                    }
+                let next = if let Some(current) = self.doclang_page {
+                    current.saturating_add(1)
+                } else {
+                    self.emit_doclang_page(1)?;
+                    2
                 };
                 self.emit_doclang_page(next)?;
                 self.skip_subtree(local, qname)?;

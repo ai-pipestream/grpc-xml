@@ -557,8 +557,9 @@ impl ManifestWalk {
             },
             "identifier" => {
                 let kind = open.kind.unwrap_or_else(|| "identifier".to_owned());
-                let kind_enum = crate::parse::meta::meta_identifier_kind(&kind.to_ascii_lowercase())
-                    .map(|typed| typed as i32);
+                let kind_enum =
+                    crate::parse::meta::meta_identifier_kind(&kind.to_ascii_lowercase())
+                        .map(|typed| typed as i32);
                 pb::meta_item::Value::Identifier(pb::MetaIdentifier {
                     kind,
                     value,

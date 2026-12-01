@@ -526,7 +526,9 @@ impl DocumentFold {
         };
         let civil = civil_of(date);
         let instant = timestamp_of(date);
-        let typed = date.kind_enum.and_then(|v| pb::MetaDateKind::try_from(v).ok());
+        let typed = date
+            .kind_enum
+            .and_then(|v| pb::MetaDateKind::try_from(v).ok());
         match typed {
             Some(
                 pb::MetaDateKind::Pub
@@ -2791,7 +2793,10 @@ mod tests {
             Some(doc::IdentifierScheme::Doi as i32)
         );
         assert_eq!(
-            identifier_scheme(Some(pb::MetaIdentifierKind::PublisherId as i32), "publisher-id"),
+            identifier_scheme(
+                Some(pb::MetaIdentifierKind::PublisherId as i32),
+                "publisher-id"
+            ),
             Some(doc::IdentifierScheme::PublisherId as i32)
         );
         assert_eq!(

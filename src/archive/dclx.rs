@@ -169,7 +169,7 @@ pub(super) fn parse<R: BufRead>(
             if let Some(dims) = images.pages.get(&page.page_no).and_then(|s| s.dimensions) {
                 page.width = Some(dims.0);
                 page.height = Some(dims.1);
-                page.unit = "px".to_owned();
+                "px".clone_into(&mut page.unit);
             }
         }
         if let Some(fold) = fold.as_mut() {

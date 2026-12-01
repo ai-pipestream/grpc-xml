@@ -283,7 +283,7 @@ fn decode(shape: &MetaShape, tree: &MetaTree) -> pb::meta_item::Value {
     }
 }
 
-/// Maps a lower-cased date kind string to the typed MetaDateKind enum.
+/// Maps a lower-cased date kind string to the typed `MetaDateKind` enum.
 pub(crate) fn meta_date_kind(kind: &str) -> Option<pb::MetaDateKind> {
     match kind {
         "pub" => Some(pb::MetaDateKind::Pub),
@@ -301,7 +301,7 @@ pub(crate) fn meta_date_kind(kind: &str) -> Option<pb::MetaDateKind> {
     }
 }
 
-/// Maps a lower-cased identifier scheme string to the typed MetaIdentifierKind enum.
+/// Maps a lower-cased identifier scheme string to the typed `MetaIdentifierKind` enum.
 pub(crate) fn meta_identifier_kind(kind: &str) -> Option<pb::MetaIdentifierKind> {
     match kind {
         "doi" => Some(pb::MetaIdentifierKind::Doi),

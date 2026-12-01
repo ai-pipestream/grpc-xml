@@ -51,7 +51,7 @@ pub(super) fn clean_archive_rel(raw: &str) -> Option<String> {
 }
 
 /// Parse `pages/<n>.<ext>` into `(page_no, mimetype)` when `<n>` is a positive
-/// ASCII integer (`>= 1`) and `<ext>` is a supported DocLang archive image.
+/// ASCII integer (`>= 1`) and `<ext>` is a supported `DocLang` archive image.
 pub(super) fn parse_page_member_name(path: &str) -> Option<(u32, &'static str)> {
     let file = path.strip_prefix("pages/")?;
     if file.contains('/') {
@@ -232,7 +232,7 @@ fn embed_item_image(slot: &mut Option<doc::ImageRef>, assets: &BTreeMap<String, 
     let Some(stored) = assets.get(&cleaned) else {
         return;
     };
-    image.mimetype = stored.mimetype.to_owned();
+    stored.mimetype.clone_into(&mut image.mimetype);
     if image.dpi == 0 {
         image.dpi = 72;
     }
