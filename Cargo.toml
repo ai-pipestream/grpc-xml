@@ -8,9 +8,9 @@ repository = "https://git.rokkon.com/ai-pipestream/grpc-xml"
 keywords = ["xml", "jats", "xbrl", "grpc", "streaming"]
 categories = ["parsing", "network-programming"]
 edition = "2024"
-# The floor is set by the dependencies: tonic 0.14 needs 1.88, quick-xml
-# 0.42 needs 1.86, edition 2024 itself needs 1.85.
-rust-version = "1.88"
+# The floor is set by the dependencies: zip 9.9 needs 1.89, tonic 0.14
+# needs 1.88, edition 2024 itself needs 1.85.
+rust-version = "1.89"
 publish = false
 
 [dependencies]
@@ -22,26 +22,26 @@ quick-xml = { version = "0.42.0", features = ["encoding"] }
 # decoder is switched before any byte is decoded under the wrong assumption;
 # already in the tree through quick-xml's `encoding` feature.
 encoding_rs = "0.8"
-prost = "0.14.4"
+prost = "0.14.6"
 # `google.protobuf.Value`, which the vendored document schema uses for the
 # `BaseMeta.custom_fields` escape hatch the Document fold writes into.
-prost-types = "0.14.4"
+prost-types = "0.14.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "net", "time"] }
 tokio-stream = "0.1"
-tonic = { version = "0.14.6", features = ["gzip", "zstd"] }
-tonic-health = "0.14.6"
-tonic-prost = "0.14.6"
-tonic-reflection = "0.14.6"
+tonic = { version = "0.14.9", features = ["gzip", "zstd"] }
+tonic-health = "0.14.9"
+tonic-prost = "0.14.9"
+tonic-reflection = "0.14.9"
 # DocLang archives (.dclx) are OPC zips; deflate is the only compression
 # the format uses, and the tests build their fixtures with the same crate.
-zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 # Google Books METS exports are gzipped tars; the archive driver streams the
 # gzip through the tar reader and counts every inflated byte against the cap.
-flate2 = "1.1.9"
+flate2 = "1.1.11"
 tar = "0.4.46"
 
 [build-dependencies]
-tonic-prost-build = "0.14.6"
+tonic-prost-build = "0.14.9"
 
 [dev-dependencies]
 # "net" enables TcpListenerStream for the in-process integration test server.

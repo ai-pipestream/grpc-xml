@@ -11,27 +11,11 @@ use super::dclx_images::{
     ArchiveImages, StoredImage, clean_archive_rel, embed_archive_images, image_dimensions,
     mime_from_path, parse_page_member_name,
 };
-use super::{budget_for, read_inflated, stream_error};
+use super::{budget_for, read_inflated, stream_error, zip_error_message};
 use crate::document_fold::DocumentFold;
 use crate::parse::{self, EmitFn, InputStats, ParseConfig, ParseError};
 use crate::proto::v1 as pb;
 use crate::sniff::{Dialect, Evidence};
-
-/// Render a zip error with the wording zip 7.x used.
-///
-/// zip 8.x moved the unsupported-compression case out of
-/// `UnsupportedArchive` into its own `CompressionMethodNotSupported(u16)`
-/// variant with a new display string. The message leaks to the wire through
-/// `INVALID_ARGUMENT`, so the 7.x phrasing is pinned here; every other
-/// variant kept its wording across the major bump.
-fn zip_error_message(error: &zip::result::ZipError) -> String {
-    match error {
-        zip::result::ZipError::CompressionMethodNotSupported(_) => {
-            "unsupported Zip archive: Compression method not supported".to_owned()
-        }
-        other => other.to_string(),
-    }
-}
 
 /// True when `document.xml` contains a `<page_break` or `<page-break` start tag.
 fn has_doclang_page_break(xml: &[u8]) -> bool {
