@@ -223,6 +223,22 @@ impl<R: Read> Read for Metered<'_, R> {
 
 /// Turn an I/O failure from an archive read into the fleet taxonomy.
 ///
+/// Render a zip error with the wording zip 7.x used.
+///
+/// zip 8.x moved the unsupported-compression case out of
+/// `UnsupportedArchive` into its own `CompressionMethodNotSupported(u16)`
+/// variant with a new display string. The message leaks to the wire through
+/// `INVALID_ARGUMENT`, so the 7.x phrasing is pinned here; every other
+/// variant kept its wording across the major bump.
+fn zip_error_message(error: &zip::result::ZipError) -> String {
+    match error {
+        zip::result::ZipError::CompressionMethodNotSupported(_) => {
+            "unsupported Zip archive: Compression method not supported".to_owned()
+        }
+        other => other.to_string(),
+    }
+}
+
 /// The request-stream reader signals a tripped byte cap through an
 /// `io::Error`, and that must stay `RESOURCE_EXHAUSTED` even when it
 /// surfaces through a decompressor; everything else at this layer is the
@@ -237,6 +253,18 @@ fn stream_error(error: &io::Error, input: &InputStats) -> ParseError {
         return ParseError::TooLarge {
             limit_bytes: input.limit_bytes,
         };
+    }
+    // zip 9.x opens a member without checking its compression method and
+    // reports an unsupported one on the first read, as an `io::Error` that
+    // wraps the `ZipError`; it gets the same wording as a failed open.
+    if let Some(zip_error) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<zip::result::ZipError>())
+    {
+        return ParseError::Malformed(format!(
+            "unreadable ZIP archive: {}",
+            zip_error_message(zip_error)
+        ));
     }
     ParseError::Malformed(format!("archive data cannot be read: {error}"))
 }
