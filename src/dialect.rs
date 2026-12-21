@@ -206,8 +206,20 @@ impl Inline {
             hyperlink: names
                 .iter()
                 .find_map(|name| attrs.get(name))
-                .map(str::to_owned),
+                .and_then(accepted_hyperlink),
             link_from_text: Some(scheme),
+            ..Self::default()
+        }
+    }
+
+    /// A run that links out only when the source states a usable href.
+    /// Missing, empty and malformed hrefs leave the run as plain text.
+    fn explicit_link(attrs: &Attrs, names: &[&str]) -> Self {
+        Self {
+            hyperlink: names
+                .iter()
+                .find_map(|name| attrs.get(name))
+                .and_then(accepted_hyperlink),
             ..Self::default()
         }
     }
@@ -260,7 +272,10 @@ fn jats_inline(ctx: &ElementCtx<'_>) -> Option<Inline> {
         // Nested inside a captured paragraph these cannot become their own
         // FORMULA item, so the run says the text is notation instead.
         "inline-formula" | "tex-math" | "math" => Some(Inline::styled(pb::SpanStyle::Math)),
-        "ext-link" | "self-uri" | "uri" => Some(Inline::link(ctx.attrs, &["href"], "")),
+        // A JATS `uri` or `ext-link` is a link only when the source states a
+        // usable href. Missing or invalid hrefs stay plain text: the run's
+        // own words are not a destination.
+        "ext-link" | "self-uri" | "uri" => Some(Inline::explicit_link(ctx.attrs, &["href"])),
         "email" => Some(Inline::link(ctx.attrs, &["href"], "mailto:")),
         "xref" => Some(Inline::reference(
             ctx.attrs,
@@ -478,6 +493,90 @@ pub const fn section_containers(dialect: Dialect) -> &'static [&'static str] {
     }
 }
 
+/// A hyperlink the source stated, or `None` when the address is missing or
+/// not a usable target.
+///
+/// Matches Docling's `parse_hyperlink`: an empty address is nothing, an
+/// address without a scheme is kept as a path, and an address whose scheme
+/// names a URL that cannot be parsed is dropped so the link text stays
+/// plain. The original spelling is kept; this function only decides whether
+/// the address is usable.
+#[must_use]
+pub(crate) fn accepted_hyperlink(raw: &str) -> Option<String> {
+    let address = raw.trim();
+    if address.is_empty() {
+        return None;
+    }
+    match url_scheme(address) {
+        UrlScheme::None => Some(address.to_owned()),
+        UrlScheme::Named => usable_url(address).then(|| address.to_owned()),
+    }
+}
+
+/// How an address states its scheme, as `urllib.parse.urlparse` reports it.
+enum UrlScheme {
+    /// No scheme, or a one-letter scheme that is a Windows drive.
+    None,
+    /// A scheme longer than one letter.
+    Named,
+}
+
+/// Read the scheme of `address` without accepting or rejecting the rest.
+fn url_scheme(address: &str) -> UrlScheme {
+    let Some((scheme, _)) = address.split_once(':') else {
+        return UrlScheme::None;
+    };
+    if scheme.is_empty() {
+        return UrlScheme::None;
+    }
+    // A one-letter scheme is a Windows drive, as in `C:\docs\page.html`.
+    if scheme.len() == 1 {
+        return UrlScheme::None;
+    }
+    if !scheme
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+    {
+        // `urlparse` treats a non-scheme prefix as no scheme, so the whole
+        // string is a path.
+        return UrlScheme::None;
+    }
+    UrlScheme::Named
+}
+
+/// True when `address` is a URL a consumer can follow.
+///
+/// This is a conservative stand-in for a full URL parser: a named scheme, a
+/// non-empty remainder, and none of the characters that make Docling's
+/// `AnyUrl` reject the JATS regression (`{port}`, spaces, broken IPv6).
+fn usable_url(address: &str) -> bool {
+    if address.chars().any(|c| {
+        c.is_whitespace() || matches!(c, '{' | '}' | '<' | '>' | '"' | '|' | '\\' | '^' | '`')
+    }) {
+        return false;
+    }
+    let Some((_, rest)) = address.split_once(':') else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    if let Some(after) = rest.strip_prefix("//") {
+        let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return false;
+        }
+        if authority.contains('[') && !authority.contains(']') {
+            return false;
+        }
+        if authority.contains(']') && !authority.contains('[') {
+            return false;
+        }
+    }
+    true
+}
+
 /// Decide what an element means. The whole of the family-specific mapping.
 #[must_use]
 pub fn action(dialect: Dialect, ctx: &ElementCtx<'_>) -> Action {
@@ -621,6 +720,12 @@ fn jats(ctx: &ElementCtx<'_>) -> Action {
             Action::Capture(Capture::new(pb::XmlItemLabel::Paragraph, "abstract"))
         }
         "p" => Action::Capture(Capture::new(pb::XmlItemLabel::Paragraph, "")),
+        // Figure alternative text is metadata of the picture, not a
+        // paragraph of the body. Captured so the driver can attach it when
+        // the enclosing `fig` closes.
+        "alt-text" if ctx.inside("fig") => {
+            Action::Capture(Capture::new(pb::XmlItemLabel::Text, "alt-text"))
+        }
         "disp-quote" => Action::Capture(Capture::new(pb::XmlItemLabel::Paragraph, "quote")),
         "disp-formula" | "inline-formula" | "tex-math" | "mml:math" => {
             Action::Capture(Capture::new(pb::XmlItemLabel::Formula, ""))
@@ -876,6 +981,24 @@ mod tests {
     }
 
     #[test]
+    fn accepted_hyperlink_keeps_paths_and_drops_malformed_urls() {
+        assert_eq!(
+            accepted_hyperlink("https://example.org/spec").as_deref(),
+            Some("https://example.org/spec")
+        );
+        assert_eq!(accepted_hyperlink("  ").as_deref(), None);
+        assert_eq!(accepted_hyperlink("").as_deref(), None);
+        assert_eq!(
+            accepted_hyperlink("https://api.example.org:{port}/v1").as_deref(),
+            None
+        );
+        assert_eq!(
+            accepted_hyperlink("sub/page.html").as_deref(),
+            Some("sub/page.html")
+        );
+    }
+
+    #[test]
     fn a_jats_link_yields_its_href_and_a_jats_xref_its_targets() {
         let ancestors = path(&["article", "body", "sec", "p"]);
         let attrs = Attrs(vec![(
@@ -884,7 +1007,23 @@ mod tests {
         )]);
         let link = jats_inline(&ctx("ext-link", &ancestors, &attrs)).expect("a link is inline");
         assert_eq!(link.hyperlink.as_deref(), Some("https://example.org/spec"));
+        assert!(
+            link.link_from_text.is_none(),
+            "JATS links do not invent a target from the run text"
+        );
         assert!(link.references.is_empty(), "{:?}", link.references);
+
+        let missing =
+            jats_inline(&ctx("uri", &ancestors, &Attrs::default())).expect("uri is inline");
+        assert!(missing.hyperlink.is_none());
+        assert!(missing.link_from_text.is_none());
+
+        let malformed = Attrs(vec![(
+            "xlink:href".to_owned(),
+            "https://api.example.org:{port}/v1".to_owned(),
+        )]);
+        let bad = jats_inline(&ctx("ext-link", &ancestors, &malformed)).expect("a link is inline");
+        assert!(bad.hyperlink.is_none());
 
         // A JATS xref may name several targets in one attribute, and each is
         // its own edge of the reference graph.

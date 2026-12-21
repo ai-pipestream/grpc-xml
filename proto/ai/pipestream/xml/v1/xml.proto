@@ -684,6 +684,14 @@ message TextItem {
   // dialects have these, and only when the source marks words: hOCR does,
   // with `ocrx_word`. Empty everywhere else.
   repeated WordBox words = 21;
+
+  // Alternative text authored for a picture, from a JATS `alt-text` on the
+  // `fig` or on its single direct `graphic`. Absent when the source states
+  // none, and absent when the figure has more than one alternative or more
+  // than one graphic rendition, because choosing one would invent a
+  // description the source did not uniquely state. Only set on
+  // `XML_ITEM_LABEL_PICTURE`.
+  optional string alt_text = 22;
 }
 
 // TableStart opens a streamed table. Rows follow, then `TableEnd`.

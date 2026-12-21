@@ -891,6 +891,7 @@ impl MetsDriver<'_> {
                 list_depth: None,
                 enumerated: false,
                 words: line.words,
+                alt_text: None,
             };
             self.counts.text_items += 1;
             self.send(pb::parse_xml_response::Event::TextItem(item))?;
