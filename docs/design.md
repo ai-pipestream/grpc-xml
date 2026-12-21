@@ -279,7 +279,7 @@ rather than about the document; false means ordinary character data.
 
 **Inline runs** (`emit_inline_spans`). `TextItem.spans` folds onto
 `TextItemBase.spans`: styles onto `Formatting` (including its `monospace`,
-`small_caps` and `math` bits), an `ext-link` href onto
+`small_caps` and `math` bits), a JATS `ext-link` or `uri` href onto
 `InlineSpan.hyperlink`, and each `xref`/`claim-ref` identifier onto its own
 `InlineSpan.target`, with `reference_kind` naming what it points at and
 `InlineSpan.reference` keeping the source's key verbatim. The two reference
@@ -305,7 +305,11 @@ its extension (`application/octet-stream` when the extension names none).
 A picture that names nothing has no `image`. The path, role and element id
 ride on the picture's `XmlSource` like any item's.
 `captions` stays empty: a figure's real caption reaches the fold as its own
-`CAPTION` event.
+`CAPTION` event. A JATS figure's unambiguous `alt-text` rides on the
+picture event as `TextItem.alt_text` and folds onto `PictureItem.meta`:
+`description` (the Docling slot) and `alt_text` (the schema's accessibility
+slot). Figure-level text wins; a single direct graphic is the fallback.
+Several alternatives or several renditions leave both slots empty.
 
 **Tables.** `table_start` opens one, each `table_row` becomes a grid row,
 `table_end` finalizes `num_rows`/`num_cols` and appends the `TableItem`.
@@ -313,14 +317,20 @@ Both `grid` and the flat `table_cells` are populated; a cell's
 `start/end_row/col_offset_idx` are computed from the running grid position
 honoring the spans already in flight, so a row under a `rowspan` starts at
 the first free column. A `table_start` caption becomes a `CAPTION` text item
-created *first* and referenced from the table's `captions[]`.
+created *first* and referenced from the table's `captions[]`. A JATS
+`table-wrap-foot` note, whether a direct `fn` or an `fn` inside `fn-group`,
+folds as a `FOOTNOTE` whose parent is the table and whose ref is listed on
+`TableItem.footnotes` in source order. Article-level notes stay footnotes
+of the heading they sit under.
 
 A cell is a capture like any other. Its markup flattens into the cell's text
 and the dialect's inline vocabulary leaves a run over it, so `TableCell.spans`
 folds onto `TableCell.spans` on the Document plane exactly as a paragraph's
 runs fold onto `TextItemBase.spans`: styles onto `Formatting`, an `ext-link`
-onto `hyperlink`, an `xref` onto a `target` with its `reference_kind` and its
-key. A cross-reference inside a cell resolves in the same end-of-stream pass
+or `uri` onto `hyperlink`, an `xref` onto a `target` with its `reference_kind`
+and its key. A JATS `uri` or `ext-link` whose href is missing, empty or not
+a usable URL stays plain text: the run's own words are not a destination.
+A cross-reference inside a cell resolves in the same end-of-stream pass
 a paragraph's does: a citation in a cell names the same reference list, and
 both `grid` and `table_cells` are rewritten so a reader of either sees the
 same graph. Runs are gated by `emit_inline_spans` in a cell as everywhere

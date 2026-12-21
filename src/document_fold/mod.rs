@@ -153,6 +153,11 @@ pub struct DocumentFold {
     lists: Vec<(u32, bool, String)>,
     /// What is left of [`MAX_SPAN_SLOTS`] for this document.
     span_slots_left: u64,
+    /// The table most recently appended, with the `table-wrap` path its
+    /// footnotes sit under. Footnotes arrive after `table_end`, so the fold
+    /// keeps this until a later table replaces it; a footnote whose path is
+    /// not under that wrap is not attached.
+    last_table: Option<(String, String)>,
 }
 
 /// A table being assembled from `table_start` / `table_row` / `table_end`.
@@ -174,6 +179,9 @@ struct PendingTable {
     /// The column geometry the source declared, which arrives on the closing
     /// event and so is empty until then.
     columns: Vec<doc::TableColumnSchema>,
+    /// Positional path of the table element, used to recognise footnotes
+    /// that belong to the same `table-wrap`.
+    path: String,
 }
 
 impl Default for DocumentFold {
@@ -213,6 +221,7 @@ impl DocumentFold {
             root_namespace: String::new(),
             lists: Vec::new(),
             span_slots_left: MAX_SPAN_SLOTS,
+            last_table: None,
         }
     }
 
@@ -268,6 +277,7 @@ impl DocumentFold {
         self.summary.clear();
         self.root_namespace.clear();
         self.lists.clear();
+        self.last_table = None;
         std::mem::replace(&mut self.document, Self::new().document)
     }
 
@@ -826,7 +836,7 @@ impl DocumentFold {
             // Anything that is not a list item ends the run of list items,
             // which is what makes one group one contiguous list.
             self.lists.clear();
-            self.current_parent()
+            self.footnote_parent(item, label)
         };
         let self_ref = format!("#/texts/{}", self.document.texts.len());
         let (element_name, namespace) = identity_of(item, &self.root_namespace);
@@ -905,6 +915,9 @@ impl DocumentFold {
         self.claim_anchor(item.element_id.as_ref(), &self_ref);
         self.collect_source_meta(item, label);
         self.link_child(&parent, &self_ref);
+        if label == pb::XmlItemLabel::Footnote {
+            self.attach_table_footnote(&parent, &self_ref);
+        }
         if label == pb::XmlItemLabel::SectionHeader {
             self.headings.push((level, self_ref.clone()));
         }
@@ -1151,6 +1164,7 @@ impl DocumentFold {
             // base fields too, so the identity is stated on the item.
             source_element_name: element_name,
             source_namespace: namespace,
+            meta: picture_meta(item.alt_text.as_deref()),
             ..doc::PictureItem::default()
         });
         self.claim_anchor(item.element_id.as_ref(), &self_ref);
@@ -1211,6 +1225,7 @@ impl DocumentFold {
             occupied: BTreeSet::new(),
             num_cols: 0,
             columns: Vec::new(),
+            path: start.path.clone(),
         });
     }
 
@@ -1312,6 +1327,9 @@ impl DocumentFold {
         self.document.tables.push(item);
         self.claim_anchor(element_id.as_ref(), &self_ref);
         self.link_child(&parent, &self_ref);
+        if let Some(wrap) = table_wrap_path(&pending.path) {
+            self.last_table = Some((wrap, self_ref));
+        }
     }
 
     // ------------------------------------------------------------------ facts
@@ -1551,6 +1569,31 @@ impl DocumentFold {
             .map_or_else(|| BODY_REF.to_owned(), |(_, self_ref)| self_ref.clone())
     }
 
+    /// Parent of a text item: a table footnote hangs off its table, and
+    /// everything else hangs off the heading ladder.
+    fn footnote_parent(&self, item: &pb::TextItem, label: pb::XmlItemLabel) -> String {
+        if label == pb::XmlItemLabel::Footnote
+            && let Some((wrap, table_ref)) = self.last_table.as_ref()
+            && footnote_belongs_to_table(&item.path, wrap)
+        {
+            return table_ref.clone();
+        }
+        self.current_parent()
+    }
+
+    /// Record a table footnote on the table that owns it.
+    fn attach_table_footnote(&mut self, parent: &str, footnote_ref: &str) {
+        let Some(index) = parent
+            .strip_prefix("#/tables/")
+            .and_then(|index| index.parse::<usize>().ok())
+        else {
+            return;
+        };
+        if let Some(table) = self.document.tables.get_mut(index) {
+            table.footnotes.push(reference(footnote_ref));
+        }
+    }
+
     /// Close every open header a level-`level` header ends, so that the next
     /// heading is nested under the nearest header of a lower level. A header
     /// of the same level closes the one before it: siblings, not parent and
@@ -1564,9 +1607,9 @@ impl DocumentFold {
     /// Both halves of the parent link: the item names its parent, and the
     /// parent lists the item. An integrity check fails on either one alone.
     ///
-    /// The only parents this fold makes are the body, the furniture root,
-    /// section headers and list groups, so a ref that is none of those is a bug in the caller
-    /// rather than something to resolve generically.
+    /// The parents this fold makes are the body, the furniture root, section
+    /// headers, list groups and tables, so a ref that is none of those is a
+    /// bug in the caller rather than something to resolve generically.
     fn link_child(&mut self, parent: &str, child: &str) {
         if parent == BODY_REF {
             if let Some(body) = self.document.body.as_mut() {
@@ -1582,6 +1625,13 @@ impl DocumentFold {
         {
             if let Some(group) = self.document.groups.get_mut(index) {
                 group.children.push(reference(child));
+            }
+        } else if let Some(index) = parent
+            .strip_prefix("#/tables/")
+            .and_then(|index| index.parse::<usize>().ok())
+        {
+            if let Some(table) = self.document.tables.get_mut(index) {
+                table.children.push(reference(child));
             }
         } else if let Some(base) = self.heading_base(parent) {
             base.children.push(reference(child));
@@ -2038,6 +2088,36 @@ const fn xml_source(locator: doc::XmlSource) -> doc::SourceType {
     doc::SourceType {
         source: Some(doc::source_type::Source::Xml(locator)),
     }
+}
+
+/// Picture metadata from authored alternative text.
+///
+/// Docling stores JATS `alt-text` in `PictureMeta.description`. The Document
+/// schema also has `alt_text` for the source's alternative text verbatim, so
+/// both slots are filled from the same string: one is the Docling field, the
+/// other is the accessibility field.
+fn picture_meta(alt_text: Option<&str>) -> Option<doc::PictureMeta> {
+    let text = alt_text.filter(|text| !text.is_empty())?;
+    Some(doc::PictureMeta {
+        description: Some(doc::DescriptionMetaField {
+            text: text.to_owned(),
+            ..doc::DescriptionMetaField::default()
+        }),
+        alt_text: Some(text.to_owned()),
+        ..doc::PictureMeta::default()
+    })
+}
+
+/// The `table-wrap` path a table sits in, when the table path names one.
+fn table_wrap_path(table_path: &str) -> Option<String> {
+    let (wrap, _) = table_path.rsplit_once('/')?;
+    wrap.contains("table-wrap").then(|| wrap.to_owned())
+}
+
+/// True when a footnote path sits in the footer of the named table wrap.
+fn footnote_belongs_to_table(footnote_path: &str, wrap_path: &str) -> bool {
+    footnote_path.starts_with(wrap_path)
+        && footnote_path[wrap_path.len()..].contains("/table-wrap-foot/")
 }
 
 /// The media type a picture reference's extension names, or the generic

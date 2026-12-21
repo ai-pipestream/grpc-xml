@@ -476,6 +476,7 @@ fn drive<R: BufRead>(
         table: None,
         island: None,
         pending_caption: None,
+        figures: Vec::new(),
         fact: None,
         contexts: HashMap::new(),
         units: HashMap::new(),
@@ -576,11 +577,23 @@ struct Capture {
     /// The list this item belongs to, read off the open-element stack when
     /// the capture opens; only a list item ever has one.
     list: Option<ListPlacement>,
-    /// True when the capture feeds `pending_caption` instead of the stream.
-    is_caption: bool,
+    /// Where the finished text goes: the stream, a pending caption, or the
+    /// enclosing figure's alternative text.
+    kind: CaptureKind,
     /// True when the previous child event was an element end, which is where
     /// a word boundary between two sibling elements belongs.
     after_child: bool,
+}
+
+/// Destination of a finished capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureKind {
+    /// A normal streamed item.
+    Item,
+    /// A caption waiting for the table or figure that follows it.
+    Caption,
+    /// JATS `alt-text` attached to the enclosing figure.
+    AltText,
 }
 
 /// Where a list item sits: the nesting depth of its list and whether that
@@ -622,6 +635,32 @@ struct PendingCaption {
     /// Stack length of the wrapper element; an unconsumed caption is emitted
     /// on its own when that wrapper closes.
     wrapper_depth: usize,
+}
+
+/// A JATS `fig` whose pictures wait for the figure to close.
+///
+/// Alternative text can sit on the figure or on its graphic, and either can
+/// follow the `graphic` start tag, so the picture is not complete until
+/// `</fig>`. Holding one figure is bounded; holding the document is not.
+struct PendingFigure {
+    /// Stack length of the `fig` element.
+    depth: usize,
+    /// Direct `alt-text` children of the figure, in document order.
+    fig_alts: Vec<String>,
+    /// Every `graphic` / `inline-graphic` seen under this figure, including
+    /// ones that named no href and so produced no picture.
+    graphics: Vec<PendingGraphic>,
+}
+
+/// One graphic inside an open figure.
+struct PendingGraphic {
+    /// True when the graphic is a direct child of the `fig`.
+    direct: bool,
+    /// Direct `alt-text` children of this graphic.
+    alts: Vec<String>,
+    /// The picture event, held until the figure closes. Absent when the
+    /// graphic named no href.
+    item: Option<pb::TextItem>,
 }
 
 /// One materialized XML event.
@@ -695,6 +734,9 @@ struct Driver<'a, R: BufRead> {
     table: Option<Table>,
     island: Option<Island>,
     pending_caption: Option<PendingCaption>,
+    /// Open JATS figures, innermost last. A picture inside a `fig` is held
+    /// until the figure closes so its `alt-text` can be attached.
+    figures: Vec<PendingFigure>,
     fact: Option<PendingFact>,
     contexts: HashMap<String, pb::XbrlContext>,
     units: HashMap<String, pb::XbrlUnit>,
