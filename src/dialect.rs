@@ -23,6 +23,11 @@
 //! Every element with any becomes a paragraph whose role is the element's own
 //! name, so a document nobody wrote rules for still loses no text.
 
+mod jats;
+
+pub(crate) use jats::HEADED_BLOCKS;
+use jats::{jats, jats_inline};
+
 use crate::proto::v1 as pb;
 use crate::sniff::{Dialect, NS_XBRL_INSTANCE, NS_XBRL_LINKBASE};
 
@@ -80,6 +85,9 @@ pub enum Action {
     /// it inside the same wrapper. Unconsumed captions are emitted as
     /// ordinary `CAPTION` items when the wrapper closes.
     Caption,
+    /// Collect this element's text as the number of the heading that follows
+    /// it inside the same parent, such as the `2.1` of a JATS section.
+    Label,
     /// Open a table: emit `TableStart`, then a `TableRow` per source row,
     /// then `TableEnd`.
     Table,
@@ -254,48 +262,6 @@ pub fn inline(dialect: Dialect, ctx: &ElementCtx<'_>) -> Option<Inline> {
         // by the archive driver rather than by a capture. The generic rules
         // open no capture, so nothing is ever inside one.
         Dialect::Xbrl | Dialect::MetsGbs | Dialect::Generic => None,
-    }
-}
-
-/// JATS inline vocabulary: emphasis, `ext-link`, `uri`, `email` and the
-/// `xref` cross-reference graph.
-fn jats_inline(ctx: &ElementCtx<'_>) -> Option<Inline> {
-    match ctx.local {
-        "bold" => Some(Inline::styled(pb::SpanStyle::Bold)),
-        "italic" | "em" => Some(Inline::styled(pb::SpanStyle::Italic)),
-        "underline" => Some(Inline::styled(pb::SpanStyle::Underline)),
-        "strike" => Some(Inline::styled(pb::SpanStyle::Strikethrough)),
-        "monospace" => Some(Inline::styled(pb::SpanStyle::Monospace)),
-        "sc" => Some(Inline::styled(pb::SpanStyle::SmallCaps)),
-        "sup" => Some(Inline::styled(pb::SpanStyle::Superscript)),
-        "sub" => Some(Inline::styled(pb::SpanStyle::Subscript)),
-        // Nested inside a captured paragraph these cannot become their own
-        // FORMULA item, so the run says the text is notation instead.
-        "inline-formula" | "tex-math" | "math" => Some(Inline::styled(pb::SpanStyle::Math)),
-        // A JATS `uri` or `ext-link` is a link only when the source states a
-        // usable href. Missing or invalid hrefs stay plain text: the run's
-        // own words are not a destination.
-        "ext-link" | "self-uri" | "uri" => Some(Inline::explicit_link(ctx.attrs, &["href"])),
-        "email" => Some(Inline::link(ctx.attrs, &["href"], "mailto:")),
-        "xref" => Some(Inline::reference(
-            ctx.attrs,
-            "rid",
-            jats_reference_kind(ctx.attrs.get("ref-type")),
-        )),
-        _ => None,
-    }
-}
-
-/// The JATS `ref-type` vocabulary, as the source states it.
-fn jats_reference_kind(ref_type: Option<&str>) -> pb::ReferenceKind {
-    match ref_type {
-        Some("bibr") => pb::ReferenceKind::Citation,
-        Some("fn") => pb::ReferenceKind::Footnote,
-        Some("fig") => pb::ReferenceKind::Figure,
-        Some("table") => pb::ReferenceKind::Table,
-        Some("disp-formula") => pb::ReferenceKind::Equation,
-        Some("sec") => pb::ReferenceKind::Section,
-        _ => pb::ReferenceKind::CrossRef,
     }
 }
 
@@ -622,7 +588,8 @@ pub fn attribute_text(attrs: &Attrs) -> Option<String> {
 /// What the character data an element holds directly becomes, or `None`
 /// when the dialect maps elements through [`action`] instead.
 ///
-/// Only [`Dialect::Generic`] answers. Its rule knows no vocabulary, so it
+/// JATS answers for one element (the words in the caption of a box) and
+/// [`Dialect::Generic`] for every one. The generic rule knows no vocabulary, so it
 /// keeps everything and names it: each element whose own text is not blank
 /// becomes a paragraph with `role` set to the element's local name, which is
 /// the only thing the document says about what the text is. Text a child
@@ -634,8 +601,10 @@ pub fn attribute_text(attrs: &Attrs) -> Option<String> {
 /// [`attribute_text`] instead, when it has attributes.
 #[must_use]
 pub fn own_text(dialect: Dialect, ctx: &ElementCtx<'_>) -> Option<Capture> {
-    if dialect != Dialect::Generic {
-        return None;
+    match dialect {
+        Dialect::Generic => {}
+        Dialect::Jats => return jats::jats_own_text(ctx),
+        _ => return None,
     }
     let label = if ctx.ancestors.depth() == 1 && ctx.local.eq_ignore_ascii_case("title") {
         pb::XmlItemLabel::Title
@@ -649,102 +618,6 @@ pub fn own_text(dialect: Dialect, ctx: &ElementCtx<'_>) -> Option<Capture> {
 #[must_use]
 pub fn is_xbrl_infrastructure(namespace: &str) -> bool {
     namespace == NS_XBRL_INSTANCE || namespace == NS_XBRL_LINKBASE
-}
-
-/// NISO JATS: title, contributors, abstract, sections, paragraphs, tables,
-/// figures, formulas and the reference list.
-fn jats(ctx: &ElementCtx<'_>) -> Action {
-    match ctx.local {
-        // ---- front matter -------------------------------------------------
-        "article-title" if ctx.inside("title-group") => {
-            Action::Capture(Capture::new(pb::XmlItemLabel::Title, ""))
-        }
-        "article-title" => Action::Capture(Capture::new(pb::XmlItemLabel::Text, "cited-title")),
-        "subtitle" => Action::Capture(Capture::new(pb::XmlItemLabel::Text, "subtitle")),
-        "contrib" => {
-            let role = ctx
-                .attrs
-                .get("contrib-type")
-                .unwrap_or("contributor")
-                .to_owned();
-            Action::Capture(Capture {
-                label: pb::XmlItemLabel::Text,
-                role,
-                level: None,
-                ordinal: None,
-            })
-        }
-        "aff" => Action::Capture(Capture::new(pb::XmlItemLabel::Text, "affiliation")),
-        "journal-title" => Action::Capture(Capture::new(pb::XmlItemLabel::Text, "journal-title")),
-        "publisher-name" => Action::Capture(Capture::new(pb::XmlItemLabel::Text, "publisher")),
-        "article-id" => {
-            let kind = ctx.attrs.get("pub-id-type").unwrap_or("id");
-            Action::Capture(Capture::new(
-                pb::XmlItemLabel::Text,
-                &format!("article-id:{kind}"),
-            ))
-        }
-        "kwd" => Action::Capture(Capture::new(pb::XmlItemLabel::Text, "keyword")),
-        // Structured metadata: a record whose meaning is in its element
-        // names, which flattening into text destroys. Each of these decodes
-        // into a typed `MetaItem`; the containers around them are walked
-        // through so the records inside are reached one at a time.
-        "pub-date" => Action::Meta(MetaShape::Date),
-        "date" if ctx.inside("history") => Action::Meta(MetaShape::Date),
-        "permissions" => Action::Meta(MetaShape::License),
-        "award-group" | "funding-statement" => Action::Meta(MetaShape::Funding),
-        "subject" if ctx.inside("article-categories") => {
-            Action::Meta(MetaShape::Classification("jats-subject"))
-        }
-        "issn" => Action::Meta(MetaShape::Identifier("issn")),
-        "journal-id" => Action::Meta(MetaShape::Identifier("journal-id")),
-        // `history`, `funding-group` and `article-categories` are the
-        // containers around those records; they fall through to `Descend`
-        // below, so each record inside is reached on its own.
-        // Element tallies and author notes are about the file rather than
-        // about the work, and neither has a shape worth decoding.
-        "counts" | "author-notes" => Action::Skip,
-
-        // ---- body ---------------------------------------------------------
-        "title" if ctx.parent() == "sec" => {
-            Action::Capture(Capture::new(pb::XmlItemLabel::SectionHeader, ""))
-        }
-        // Inside a figure or table wrapper, the title and the caption both
-        // caption whatever follows; the bare `label` there is the "Table 1"
-        // ordinal, which the Document plane numbers for itself.
-        "title" | "caption" if CAPTION_WRAPPERS.contains(&ctx.parent()) => Action::Caption,
-        "label" if CAPTION_WRAPPERS.contains(&ctx.parent()) => Action::Skip,
-        "caption" => Action::Capture(Capture::new(pb::XmlItemLabel::Caption, "")),
-        "list-item" => Action::Capture(Capture::new(pb::XmlItemLabel::ListItem, "")),
-        "p" if ctx.inside("abstract") => {
-            Action::Capture(Capture::new(pb::XmlItemLabel::Paragraph, "abstract"))
-        }
-        "p" => Action::Capture(Capture::new(pb::XmlItemLabel::Paragraph, "")),
-        // Figure alternative text is metadata of the picture, not a
-        // paragraph of the body. Captured so the driver can attach it when
-        // the enclosing `fig` closes.
-        "alt-text" if ctx.inside("fig") => {
-            Action::Capture(Capture::new(pb::XmlItemLabel::Text, "alt-text"))
-        }
-        "disp-quote" => Action::Capture(Capture::new(pb::XmlItemLabel::Paragraph, "quote")),
-        "disp-formula" | "inline-formula" | "tex-math" | "mml:math" => {
-            Action::Capture(Capture::new(pb::XmlItemLabel::Formula, ""))
-        }
-        "code" | "preformat" => Action::Capture(Capture::new(pb::XmlItemLabel::Code, "")),
-        "fn" => Action::Capture(Capture::new(pb::XmlItemLabel::Footnote, "")),
-        "graphic" | "inline-graphic" => Action::AttrText(AttrText {
-            label: pb::XmlItemLabel::Picture,
-            role: "graphic".to_owned(),
-            attr: "href",
-        }),
-        "table" => Action::Table,
-
-        // ---- back matter ---------------------------------------------------
-        "ref" if ctx.inside("ref-list") => Action::Capture(
-            Capture::new(pb::XmlItemLabel::Reference, "").with_ordinal(ctx.attrs.ordinal("id")),
-        ),
-        _ => Action::Descend,
-    }
 }
 
 /// USPTO ST.36 / ST.96 grants and applications: bibliographic identity,

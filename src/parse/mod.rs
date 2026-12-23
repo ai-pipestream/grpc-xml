@@ -35,6 +35,7 @@ use crate::sniff::{self, Dialect};
 mod driver;
 mod encoding;
 mod island;
+mod jats;
 pub(crate) mod meta;
 mod repair;
 mod table;
@@ -477,6 +478,7 @@ fn drive<R: BufRead>(
         island: None,
         pending_caption: None,
         figures: Vec::new(),
+        pending_label: None,
         fact: None,
         contexts: HashMap::new(),
         units: HashMap::new(),
@@ -503,6 +505,9 @@ struct Frame {
     /// The element's own character data being collected, for a dialect that
     /// maps it through [`dialect::own_text`]. `None` for every other element.
     own: Option<Box<OwnText>>,
+    /// True for a block other than a section that has a heading, which
+    /// makes the headings inside it one level deeper.
+    headed: bool,
 }
 
 /// The character data an element holds directly, between its child
@@ -574,6 +579,10 @@ struct Capture {
     attributes: Vec<pb::Attribute>,
     /// Inline runs recognized inside this capture, in the order they opened.
     spans: Vec<SpanBuild>,
+    /// The runs of the text it started with (see [`jats::Lead`]).
+    lead_spans: Vec<pb::InlineSpan>,
+    /// The block it heads once it has a text (see [`jats::Lead`]).
+    heads: Option<usize>,
     /// The list this item belongs to, read off the open-element stack when
     /// the capture opens; only a list item ever has one.
     list: Option<ListPlacement>,
@@ -594,6 +603,8 @@ enum CaptureKind {
     Caption,
     /// JATS `alt-text` attached to the enclosing figure.
     AltText,
+    /// The number of a heading, waiting for its title.
+    Label,
 }
 
 /// Where a list item sits: the nesting depth of its list and whether that
@@ -650,6 +661,8 @@ struct PendingFigure {
     /// Every `graphic` / `inline-graphic` seen under this figure, including
     /// ones that named no href and so produced no picture.
     graphics: Vec<PendingGraphic>,
+    /// The credit lines, which come after the pictures they are for.
+    credits: Vec<pb::TextItem>,
 }
 
 /// One graphic inside an open figure.
@@ -737,6 +750,9 @@ struct Driver<'a, R: BufRead> {
     /// Open JATS figures, innermost last. A picture inside a `fig` is held
     /// until the figure closes so its `alt-text` can be attached.
     figures: Vec<PendingFigure>,
+    /// The number of the heading that comes next, as the item it becomes
+    /// when no title follows it.
+    pending_label: Option<pb::TextItem>,
     fact: Option<PendingFact>,
     contexts: HashMap<String, pb::XbrlContext>,
     units: HashMap<String, pb::XbrlUnit>,

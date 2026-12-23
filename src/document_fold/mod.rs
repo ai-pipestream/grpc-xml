@@ -45,10 +45,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod headings;
 mod integrity;
 
 pub use integrity::integrity_errors;
 
+use self::headings::OpenHeading;
 use crate::document::v1 as doc;
 use crate::proto::v1 as pb;
 use crate::{COLLECTOR, VERSION};
@@ -129,10 +131,9 @@ pub struct DocumentFold {
     table: Option<PendingTable>,
     /// Arena index of the fact table, created when the first fact arrives.
     facts_table: Option<usize>,
-    /// The open section headers, outermost first: the level the wire gave each
-    /// one and the self ref content under it names as its parent. Empty means
-    /// the body is the parent.
-    headings: Vec<(u32, String)>,
+    /// The open section headers, outermost first. Empty means the body is the
+    /// parent of what comes next.
+    headings: Vec<OpenHeading>,
     /// Every source identifier this fold has given an item a home for, in
     /// first-writer-wins order. It becomes `Document.anchors`, and it is what
     /// turns a cross-reference into a resolved `FineRef`.
@@ -235,13 +236,17 @@ impl DocumentFold {
         match event.event.as_ref() {
             Some(Event::Info(info)) => self.on_info(info),
             Some(Event::TextItem(item)) => {
+                self.leave_blocks(&item.path);
                 if pb::XmlItemLabel::try_from(item.label) == Ok(pb::XmlItemLabel::Picture) {
                     self.push_picture(item);
                 } else {
                     self.push_text(item);
                 }
             }
-            Some(Event::TableStart(start)) => self.on_table_start(start),
+            Some(Event::TableStart(start)) => {
+                self.leave_blocks(&start.path);
+                self.on_table_start(start);
+            }
             Some(Event::TableRow(row)) => self.on_table_row(row),
             Some(Event::TableEnd(end)) => self.on_table_end(end),
             Some(Event::Fact(fact)) => self.on_fact(fact),
@@ -249,7 +254,10 @@ impl DocumentFold {
             Some(Event::Page(page)) => self.on_page(page),
             Some(Event::XbrlNote(note)) => self.on_xbrl_note(note),
             Some(Event::OutlineItem(entry)) => self.on_outline_item(entry),
-            Some(Event::HtmlIsland(island)) => self.on_html_island(island),
+            Some(Event::HtmlIsland(island)) => {
+                self.leave_blocks(&island.path);
+                self.on_html_island(island);
+            }
             // The trailer is counts and warnings, both of which describe the
             // typed stream rather than the document; the fold sees it only so
             // it knows the stream is over.
@@ -630,7 +638,9 @@ impl DocumentFold {
             "author" | "contributor" | "inventor" => {
                 self.source_meta.authors.push(item.text.clone());
             }
-            "abstract" => self.summary.push(item.text.clone()),
+            "abstract" if label != pb::XmlItemLabel::SectionHeader => {
+                self.summary.push(item.text.clone());
+            }
             _ => {}
         }
     }
@@ -919,7 +929,7 @@ impl DocumentFold {
             self.attach_table_footnote(&parent, &self_ref);
         }
         if label == pb::XmlItemLabel::SectionHeader {
-            self.headings.push((level, self_ref.clone()));
+            self.open_heading(item, level, &self_ref);
         }
         if self.document.name.is_empty() && label == pb::XmlItemLabel::Title {
             // `XmlInfo.title` is only set when the dialect exposes the title
@@ -1559,50 +1569,6 @@ impl DocumentFold {
     }
 
     // ------------------------------------------------------------- primitives
-
-    /// The ref new content parents to: the innermost open section header, or
-    /// the body when no header has opened yet. Content before the first
-    /// heading sits on the body, as it does upstream.
-    fn current_parent(&self) -> String {
-        self.headings
-            .last()
-            .map_or_else(|| BODY_REF.to_owned(), |(_, self_ref)| self_ref.clone())
-    }
-
-    /// Parent of a text item: a table footnote hangs off its table, and
-    /// everything else hangs off the heading ladder.
-    fn footnote_parent(&self, item: &pb::TextItem, label: pb::XmlItemLabel) -> String {
-        if label == pb::XmlItemLabel::Footnote
-            && let Some((wrap, table_ref)) = self.last_table.as_ref()
-            && footnote_belongs_to_table(&item.path, wrap)
-        {
-            return table_ref.clone();
-        }
-        self.current_parent()
-    }
-
-    /// Record a table footnote on the table that owns it.
-    fn attach_table_footnote(&mut self, parent: &str, footnote_ref: &str) {
-        let Some(index) = parent
-            .strip_prefix("#/tables/")
-            .and_then(|index| index.parse::<usize>().ok())
-        else {
-            return;
-        };
-        if let Some(table) = self.document.tables.get_mut(index) {
-            table.footnotes.push(reference(footnote_ref));
-        }
-    }
-
-    /// Close every open header a level-`level` header ends, so that the next
-    /// heading is nested under the nearest header of a lower level. A header
-    /// of the same level closes the one before it: siblings, not parent and
-    /// child.
-    fn close_headings(&mut self, level: u32) {
-        while self.headings.last().is_some_and(|(open, _)| *open >= level) {
-            self.headings.pop();
-        }
-    }
 
     /// Both halves of the parent link: the item names its parent, and the
     /// parent lists the item. An integrity check fails on either one alone.
