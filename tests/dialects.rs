@@ -1026,6 +1026,8 @@ async fn service_info_reports_the_policy_that_is_compiled_in() {
     assert!(info.default_max_document_mib > 0);
     assert!(info.ceiling_max_document_mib >= info.default_max_document_mib);
     assert!(info.max_concurrent_parses > 0);
+    assert_eq!(info.max_chunk_bytes, 1024 * 1024);
+    assert_eq!(info.event_queue_bytes, 4 * 1024 * 1024);
     let ui = info.ui.expect("ui advertisement");
     assert_eq!(ui.title, "XML");
     assert_eq!(ui.path, "/ui/xml");

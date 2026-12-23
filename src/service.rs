@@ -3,9 +3,9 @@
 //! The `ai.pipestream.xml.v1.XmlParseService` implementation.
 //!
 //! The shape is the one the fleet's Rust collectors converge on: request
-//! chunks are forwarded into a bounded channel, a blocking task pulls them
-//! through the parser as a `Read`, and parse events go back over a queue
-//! bounded in bytes that the client drains. Both bounds are small, which is
+//! chunks are forwarded into a queue bounded in bytes, a blocking task pulls
+//! them through the parser as a `Read`, and parse events go back over a
+//! queue bounded in bytes that the client drains. Both bounds are small, which is
 //! what makes backpressure real: a client that stops reading stops the
 //! parse rather than filling the server's heap with a document it is not
 //! collecting. The event queue is bounded in bytes rather than in events so
@@ -29,7 +29,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use prost::Message as _;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Sleep;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
@@ -54,8 +54,22 @@ pub const CEILING_MAX_DOCUMENT_MIB: u32 = 1024;
 /// Default number of parses admitted at once.
 pub const DEFAULT_MAX_CONCURRENT_PARSES: usize = 64;
 
-/// Bound of the chunk channel from the request stream into the parser.
-const CHUNK_CHANNEL_BOUND: usize = 8;
+/// Largest document chunk one request message may carry: 1 MiB.
+pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// What a request message may take on top of its chunk: the field tags and
+/// lengths around it, and the options beside a taxonomy.
+const MESSAGE_ALLOWANCE_BYTES: usize = 64 * 1024;
+
+/// Bound, in bytes, of the chunks waiting between the request stream and the
+/// parser. In bytes and not in messages, so that what one parse can make the
+/// server hold does not depend on the chunk size the client picks.
+const INBOUND_QUEUE_BYTES: usize = 1024 * 1024;
+
+/// What a waiting chunk costs beside its bytes: its allocation and its place
+/// in the queue. Without it a client sending one byte per message would have
+/// a million small allocations queued inside a budget of 1 MiB.
+const CHUNK_OVERHEAD_BYTES: usize = 64;
 
 /// Default bound, in encoded bytes, of the events queued for one client.
 ///
@@ -171,6 +185,7 @@ impl XmlGrpc {
     #[must_use]
     pub fn into_service(self) -> XmlParseServiceServer<Self> {
         XmlParseServiceServer::new(self)
+            .max_decoding_message_size(MAX_CHUNK_BYTES + MESSAGE_ALLOWANCE_BYTES)
     }
 
     /// The counters this service updates.
@@ -242,7 +257,7 @@ impl XmlParseService for XmlGrpc {
                     "empty ParseXml request stream; the first message must set `options`",
                 ));
             }
-            Err(status) => return Err(status),
+            Err(status) => return Err(request_error(status)),
         };
         let permit = self.admit()?;
 
@@ -265,13 +280,14 @@ impl XmlParseService for XmlGrpc {
 
         self.metrics.parses_started.fetch_add(1, Ordering::Relaxed);
 
-        let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<u8>>(CHUNK_CHANNEL_BOUND);
+        let (chunk_tx, chunk_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let queue = EventQueue {
             tx: event_tx,
             bytes: Arc::new(Semaphore::new(timeouts.event_queue_bytes)),
             capacity: timeouts.event_queue_bytes,
             stall: timeouts.consumer_stall,
+            deadline,
         };
         let stream = ParseStream::new(event_rx, Arc::clone(&queue.bytes), stats.clone());
         let forward_tx = queue.tx.clone();
@@ -330,6 +346,8 @@ impl XmlParseService for XmlGrpc {
             max_concurrent_parses: u32::try_from(self.max_concurrent_parses).unwrap_or(u32::MAX),
             // Compiled in, not configured: see `crate::security`.
             entity_expansion_disabled: true,
+            max_chunk_bytes: u32::try_from(MAX_CHUNK_BYTES).unwrap_or(u32::MAX),
+            event_queue_bytes: u32::try_from(self.timeouts.event_queue_bytes).unwrap_or(u32::MAX),
             // Frontend advertisement for the shared demo shell; the values
             // are part of the contract, not configuration.
             ui: Some(pb::UiInfo {
@@ -349,7 +367,7 @@ impl XmlParseService for XmlGrpc {
 /// exists and the path is byte for byte what it was.
 fn run_parse(
     handle: &tokio::runtime::Handle,
-    chunk_rx: mpsc::Receiver<Vec<u8>>,
+    chunk_rx: mpsc::UnboundedReceiver<QueuedChunk>,
     queue: &EventQueue,
     config: &ParseConfig,
     stats: &InputStats,
@@ -358,15 +376,15 @@ fn run_parse(
     let reader =
         io::BufReader::with_capacity(64 * 1024, ChannelReader::new(chunk_rx, stats.clone()));
     let mut events = 0u64;
-    let mut stalled = false;
+    let mut gave_up = None;
     let mut emit = |event: pb::ParseXmlResponse| {
         let sent = match queue.deliver(handle, event) {
             Delivery::Sent => true,
-            Delivery::Stalled => {
-                stalled = true;
+            Delivery::Gone => false,
+            refused @ (Delivery::Stalled | Delivery::DeadlineExceeded) => {
+                gave_up = Some(refused);
                 false
             }
-            Delivery::Gone => false,
         };
         if sent {
             events += 1;
@@ -374,10 +392,17 @@ fn run_parse(
         sent
     };
 
-    let result = parse::parse(reader, config, stats, &mut emit);
+    let mut result = parse::parse(reader, config, stats, &mut emit);
+    if matches!(result, Err(ParseError::ConsumerGone))
+        && matches!(gave_up, Some(Delivery::DeadlineExceeded))
+    {
+        result = Err(ParseError::DeadlineExceeded(
+            "the request deadline passed while events waited for the client to read".to_owned(),
+        ));
+    }
     match result {
         Ok(dialect) => metrics.record_success(dialect, stats.bytes(), events),
-        Err(ParseError::ConsumerGone) if stalled => {
+        Err(ParseError::ConsumerGone) if matches!(gave_up, Some(Delivery::Stalled)) => {
             metrics.parses_failed.fetch_add(1, Ordering::Relaxed);
             // The client is still connected and has not read for the whole
             // stall window. Ending the stream without a status would close
@@ -420,12 +445,13 @@ fn run_parse(
 /// never reach the status that says why the parse ended.
 fn forward_chunks(
     mut requests: Streaming<pb::ParseXmlRequest>,
-    chunk_tx: mpsc::Sender<Vec<u8>>,
+    chunk_tx: mpsc::UnboundedSender<QueuedChunk>,
     forward_tx: mpsc::UnboundedSender<Queued>,
     input_idle: Duration,
     deadline: Option<Instant>,
     limit_bytes: u64,
 ) {
+    let budget = Arc::new(Semaphore::new(INBOUND_QUEUE_BYTES));
     tokio::spawn(async move {
         loop {
             let deadline_passed = async {
@@ -457,7 +483,10 @@ fn forward_chunks(
                         if chunk.is_empty() {
                             continue;
                         }
-                        if chunk_tx.send(chunk).await.is_err() {
+                        // A parse that has ended drops its queue, which
+                        // gives the bytes back, so this wait ends then too.
+                        let queued = QueuedChunk::admit(chunk, &budget).await;
+                        if queued.is_none_or(|queued| chunk_tx.send(queued).is_err()) {
                             discard_upload(&mut requests, input_idle, limit_bytes).await;
                             break;
                         }
@@ -477,7 +506,7 @@ fn forward_chunks(
                 },
                 Ok(None) => break,
                 Err(transport) => {
-                    let _ = forward_tx.send(Queued::failure(transport));
+                    let _ = forward_tx.send(Queued::failure(request_error(transport)));
                     break;
                 }
             }
@@ -504,6 +533,21 @@ async fn discard_upload(
             }
         }
     }
+}
+
+/// The status for a request message that could not be read.
+///
+/// tonic reports a message over the size limit as `OUT_OF_RANGE`; gRPC's own
+/// code for it, and this service's for every other limit, is
+/// `RESOURCE_EXHAUSTED`.
+fn request_error(status: Status) -> Status {
+    if status.code() != tonic::Code::OutOfRange {
+        return status;
+    }
+    Status::resource_exhausted(format!(
+        "a request message is over the limit; send chunks of at most {MAX_CHUNK_BYTES} bytes: {}",
+        status.message()
+    ))
 }
 
 /// The status for a client that sent no request message for `idle`.
@@ -545,6 +589,30 @@ fn parse_grpc_timeout(value: &str) -> Option<Duration> {
     })
 }
 
+/// One chunk on the way to the parser, holding its share of the inbound
+/// budget until it is dropped.
+struct QueuedChunk {
+    bytes: Vec<u8>,
+    _share: OwnedSemaphorePermit,
+}
+
+impl QueuedChunk {
+    /// Wait until the queue has room for `bytes`. A chunk that would take
+    /// more than the whole budget waits for the queue to empty and then goes
+    /// alone.
+    async fn admit(bytes: Vec<u8>, budget: &Arc<Semaphore>) -> Option<Self> {
+        let cost = (bytes.len() + CHUNK_OVERHEAD_BYTES).min(INBOUND_QUEUE_BYTES);
+        let share = Arc::clone(budget)
+            .acquire_many_owned(u32::try_from(cost).ok()?)
+            .await
+            .ok()?;
+        Some(Self {
+            bytes,
+            _share: share,
+        })
+    }
+}
+
 /// One item on the way to the client, with the queue bytes it holds.
 struct Queued {
     cost: u32,
@@ -569,6 +637,8 @@ struct EventQueue {
     bytes: Arc<Semaphore>,
     capacity: usize,
     stall: Duration,
+    /// When the caller's deadline passes, if it stated one.
+    deadline: Option<Instant>,
 }
 
 /// What became of one event the parse tried to send.
@@ -576,6 +646,8 @@ enum Delivery {
     Sent,
     /// The client is still connected and took nothing for the stall window.
     Stalled,
+    /// The caller's deadline passed while the event waited.
+    DeadlineExceeded,
     /// The client is gone.
     Gone,
 }
@@ -586,15 +658,24 @@ impl EventQueue {
     /// The event waits for its encoded size in queue bytes, which is real
     /// backpressure for a client that is merely slow, and the wait is bounded
     /// by the stall window, which is an exit for one that has stopped reading
-    /// without closing the stream. An event larger than the whole queue waits
+    /// without closing the stream. The caller's deadline ends the wait too:
+    /// the stall window can be far longer than what is left of it. An event
+    /// larger than the whole queue waits
     /// for the queue to empty and then goes alone.
     fn deliver(&self, handle: &tokio::runtime::Handle, event: pb::ParseXmlResponse) -> Delivery {
         let cost = u32::try_from(event.encoded_len().clamp(1, self.capacity)).unwrap_or(u32::MAX);
         let permit = handle.block_on(async {
-            tokio::time::timeout(self.stall, self.bytes.acquire_many(cost)).await
+            let stalls = tokio::time::Instant::now() + self.stall;
+            let (gives_up, refusal) = match self.deadline.map(tokio::time::Instant::from) {
+                Some(deadline) if deadline < stalls => (deadline, Delivery::DeadlineExceeded),
+                _ => (stalls, Delivery::Stalled),
+            };
+            tokio::time::timeout_at(gives_up, self.bytes.acquire_many(cost))
+                .await
+                .map_err(|_| refusal)
         });
         match permit {
-            Err(_) => Delivery::Stalled,
+            Err(refusal) => refusal,
             // The stream closes the semaphore when the client goes away.
             Ok(Err(_)) => Delivery::Gone,
             Ok(Ok(permit)) => {
@@ -759,14 +840,16 @@ fn status_for(error: &ParseError) -> Status {
 /// crossing is also recorded in [`InputStats::capped`] for the driver to read
 /// back.
 struct ChannelReader {
-    rx: mpsc::Receiver<Vec<u8>>,
-    current: Option<(Vec<u8>, usize)>,
+    rx: mpsc::UnboundedReceiver<QueuedChunk>,
+    /// The chunk being read and how much of it is. It is dropped with its
+    /// last byte, which is what lets the next chunks in.
+    current: Option<(QueuedChunk, usize)>,
     received: u64,
     stats: InputStats,
 }
 
 impl ChannelReader {
-    fn new(rx: mpsc::Receiver<Vec<u8>>, stats: InputStats) -> Self {
+    fn new(rx: mpsc::UnboundedReceiver<QueuedChunk>, stats: InputStats) -> Self {
         Self {
             rx,
             current: None,
@@ -783,19 +866,19 @@ impl Read for ChannelReader {
         }
         loop {
             if let Some((chunk, consumed)) = &mut self.current {
-                if *consumed < chunk.len() {
-                    let n = (chunk.len() - *consumed).min(buf.len());
-                    buf[..n].copy_from_slice(&chunk[*consumed..*consumed + n]);
-                    *consumed += n;
-                    self.stats.consumed.fetch_add(n as u64, Ordering::Relaxed);
-                    return Ok(n);
+                let rest = &chunk.bytes[*consumed..];
+                let n = rest.len().min(buf.len());
+                buf[..n].copy_from_slice(&rest[..n]);
+                *consumed += n;
+                self.stats.consumed.fetch_add(n as u64, Ordering::Relaxed);
+                if *consumed == chunk.bytes.len() {
+                    self.current = None;
                 }
-                self.current = None;
+                return Ok(n);
             }
             match self.rx.blocking_recv() {
-                Some(chunk) if chunk.is_empty() => {}
                 Some(chunk) => {
-                    self.received += chunk.len() as u64;
+                    self.received += chunk.bytes.len() as u64;
                     if self.received > self.stats.limit_bytes {
                         self.stats.capped.store(true, Ordering::Relaxed);
                         return Err(io::Error::other(CAP_MARKER));
@@ -830,6 +913,44 @@ mod tests {
         assert_eq!(service.resolve_cap(0), mib(8));
         assert_eq!(service.resolve_cap(16), mib(16));
         assert_eq!(service.resolve_cap(4096), mib(64));
+    }
+
+    #[tokio::test]
+    async fn waiting_chunks_are_bounded_in_bytes_and_count_their_overhead() {
+        let budget = Arc::new(Semaphore::new(INBOUND_QUEUE_BYTES));
+        let admit = |len: usize| QueuedChunk::admit(vec![b'x'; len], &budget);
+        let blocked = |len: usize| {
+            let wait = admit(len);
+            async move {
+                tokio::time::timeout(Duration::from_millis(20), wait)
+                    .await
+                    .is_err()
+            }
+        };
+
+        // Two halves fill the queue; the next chunk waits for one to go.
+        let half = INBOUND_QUEUE_BYTES / 2 - CHUNK_OVERHEAD_BYTES;
+        let first = admit(half).await;
+        let second = admit(half).await;
+        assert!(first.is_some() && second.is_some());
+        assert!(blocked(1).await, "the queue is full");
+        drop(first);
+        assert!(!blocked(half).await, "the bytes came back");
+
+        // The largest chunk waits for an empty queue and then goes alone.
+        assert!(blocked(MAX_CHUNK_BYTES).await);
+        drop(second);
+        let alone = admit(MAX_CHUNK_BYTES).await;
+        assert!(alone.is_some());
+        assert!(blocked(1).await);
+        drop(alone);
+
+        // One-byte chunks do not pile up a million allocations.
+        let mut tiny = Vec::new();
+        while let Ok(chunk) = tokio::time::timeout(Duration::from_millis(20), admit(1)).await {
+            tiny.push(chunk);
+        }
+        assert_eq!(tiny.len(), INBOUND_QUEUE_BYTES / (1 + CHUNK_OVERHEAD_BYTES));
     }
 
     #[test]

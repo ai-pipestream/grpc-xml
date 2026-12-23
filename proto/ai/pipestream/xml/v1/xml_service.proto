@@ -73,7 +73,8 @@ message ParseOptions {
   // concept labels. Optional and XBRL-only. Accepted but unused in v1: the
   // parse proceeds with local names as labels and the trailer carries a
   // `WARNING_CODE_TAXONOMY_IGNORED` warning. Bytes, never a path — this
-  // service has no filesystem to read from.
+  // service has no filesystem to read from. The options are one request
+  // message, so the size limit of a chunk holds for them too.
   bytes taxonomy = 3;
 
   // Emit XHTML subtrees as `html_island` events instead of flattening them
@@ -144,7 +145,8 @@ message ParseXmlRequest {
     ParseOptions options = 1;
 
     // A slice of the document bytes, concatenated in stream order. An empty
-    // chunk is legal and ignored.
+    // chunk is legal and ignored. At most `max_chunk_bytes` of
+    // `GetServiceInfoResponse`; 256 KiB is a good size.
     bytes chunk = 2;
   }
 }
@@ -241,6 +243,14 @@ message GetServiceInfoResponse {
   // Frontend advertisement for the shared demo shell. Same shape in every
   // ai-pipestream grpc service: the shell reads it to build its tab bar.
   UiInfo ui = 9;
+
+  // Largest `chunk` one request message may carry, in bytes. A larger
+  // message ends the call with `RESOURCE_EXHAUSTED`.
+  uint32 max_chunk_bytes = 10;
+
+  // Encoded bytes of events this server queues for one client that is not
+  // reading them. Past it the parse waits for the client.
+  uint32 event_queue_bytes = 11;
 }
 
 // UiInfo advertises this service's tab in the shared ai-pipestream demo
