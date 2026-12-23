@@ -88,6 +88,13 @@ fn jats_reference_kind(ref_type: Option<&str>) -> pb::ReferenceKind {
     }
 }
 
+/// Words that a box's `caption` holds outside its title and paragraphs are
+/// a caption like those. Every other element maps through [`jats`].
+pub(super) fn jats_own_text(ctx: &ElementCtx<'_>) -> Option<Capture> {
+    (ctx.local == "caption" && ctx.parent() == "boxed-text")
+        .then(|| Capture::new(pb::XmlItemLabel::Caption, ""))
+}
+
 /// NISO JATS: title, contributors, abstract, sections, paragraphs, tables,
 /// figures, formulas and the reference list.
 pub(super) fn jats(ctx: &ElementCtx<'_>) -> Action {
@@ -146,6 +153,8 @@ pub(super) fn jats(ctx: &ElementCtx<'_>) -> Action {
         "counts" | "author-notes" => Action::Skip,
 
         // ---- body ---------------------------------------------------------
+        // The notes under a table are not a part of the article.
+        "title" | "label" if ctx.inside("table-wrap-foot") => text(ctx.local),
         "title" if ctx.parent() == "sec" => {
             Action::Capture(Capture::new(pb::XmlItemLabel::SectionHeader, ""))
         }
@@ -157,7 +166,9 @@ pub(super) fn jats(ctx: &ElementCtx<'_>) -> Action {
         "title" if ctx.parent() == "caption" => {
             Action::Capture(Capture::new(pb::XmlItemLabel::SectionHeader, "boxed-text"))
         }
-        "p" if ctx.parent() == "caption" => {
+        "label" if ctx.parent() == "caption" => Action::Label,
+        // Paragraphs, and markup that stands there without one.
+        _ if ctx.parent() == "caption" => {
             Action::Capture(Capture::new(pb::XmlItemLabel::Caption, ""))
         }
         // Inside a figure or table wrapper, the title and the caption both

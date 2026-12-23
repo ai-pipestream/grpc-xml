@@ -64,9 +64,8 @@ fn warnings(events: &[pb::ParseXmlResponse]) -> Vec<&str> {
     status.warnings.iter().map(|w| w.message.as_str()).collect()
 }
 
-/// Each text of the folded document with the text of the heading it is
-/// placed under, or `-` for the body itself.
-fn placed(events: &[pb::ParseXmlResponse]) -> Vec<(String, String)> {
+/// The folded document, checked for integrity.
+fn fold(events: &[pb::ParseXmlResponse]) -> doc::Document {
     let mut fold = DocumentFold::new();
     for event in events {
         fold.consume(event);
@@ -74,6 +73,13 @@ fn placed(events: &[pb::ParseXmlResponse]) -> Vec<(String, String)> {
     let folded = fold.take();
     let errors = integrity_errors(&folded);
     assert!(errors.is_empty(), "integrity: {errors:?}");
+    folded
+}
+
+/// Each text of the folded document with the text of the heading it is
+/// placed under, or `-` for the body itself.
+fn placed(events: &[pb::ParseXmlResponse]) -> Vec<(String, String)> {
+    let folded = fold(events);
     let bases: Vec<&doc::TextItemBase> = folded.texts.iter().map(base).collect();
     bases
         .iter()
@@ -243,6 +249,124 @@ fn a_box_ends_what_its_heading_covers() {
     );
 }
 
+/// A box's caption may hold words without a paragraph around them.
+#[test]
+fn a_box_keeps_every_word_of_its_caption() {
+    let events = parse(&article(
+        "",
+        "<sec><title>S</title>
+           <boxed-text><label>Box 1</label><caption id=\"c\">Bare <bold>words</bold> here</caption><p>In.</p></boxed-text>
+           <boxed-text><caption><label>Box 2</label><title>Key</title><p>Text.</p></caption></boxed-text>
+           <boxed-text><caption content-type=\"x\"/><p>Out.</p></boxed-text></sec>",
+        "",
+    ));
+    assert_eq!(
+        items(&events)[1..],
+        [
+            (SectionHeader, "boxed-text", Some(2), "Box 1"),
+            (Caption, "", None, "Bare"),
+            (Caption, "", None, "words"),
+            (Caption, "", None, "here"),
+            (Paragraph, "", None, "In."),
+            (SectionHeader, "boxed-text", Some(2), "Box 2 Key"),
+            (Caption, "", None, "Text."),
+            (Paragraph, "", None, "Out."),
+        ]
+    );
+    assert_eq!(warnings(&events), [""; 0]);
+}
+
+/// The list after a block is not the list in it.
+#[test]
+fn a_block_ends_its_list() {
+    let list = |text: &str| format!("<list><list-item><p>{text}</p></list-item></list>");
+    let events = parse(&article(
+        &format!("<abstract><title>Abstract</title>{}</abstract>", list("a")),
+        &format!(
+            "{}<sec><title>Methods</title><boxed-text><caption><title>Key</title></caption>{}</boxed-text>{}</sec>",
+            list("b"),
+            list("in the box"),
+            list("after the box"),
+        ),
+        "",
+    ));
+    let document = fold(&events);
+    let mut parents = Vec::new();
+    for group in &document.groups {
+        let parent = group.parent.as_ref().expect("a parent").r#ref.clone();
+        let heading = document
+            .texts
+            .iter()
+            .map(base)
+            .find(|text| text.self_ref == parent)
+            .map_or("-", |text| text.text.as_str());
+        parents.push(heading);
+    }
+    assert_eq!(parents, ["Abstract", "-", "Key", "Methods"]);
+}
+
+#[test]
+fn a_credit_line_follows_its_picture() {
+    let events = parse(&article(
+        "",
+        "<sec><title>S</title><fig><label>Figure 1</label><caption><p>Cells.</p></caption>
+           <graphic href=\"a.png\"/><attrib>Courtesy of the lab.</attrib></fig><p>After.</p></sec>",
+        "",
+    ));
+    let items = items(&events);
+    assert_eq!(
+        items[1..],
+        [
+            (Label::Picture, "graphic", None, "a.png"),
+            (Text, "attribution", None, "Courtesy of the lab."),
+            (Caption, "", None, "Cells."),
+            (Paragraph, "", None, "After."),
+        ]
+    );
+    let indexes: Vec<u64> = text_items(&events).iter().map(|item| item.index).collect();
+    assert!(indexes.is_sorted_by(|a, b| a < b), "in order: {indexes:?}");
+}
+
+/// The notes under a table are not a part of the article.
+#[test]
+fn a_title_under_a_table_is_not_a_heading() {
+    let events = parse(&article(
+        "",
+        "<sec><title>S</title><table-wrap><table><tr><td>1</td></tr></table>
+           <table-wrap-foot><fn-group><title>Notes</title><fn><p>One.</p></fn></fn-group></table-wrap-foot>
+           </table-wrap><p>After.</p></sec>",
+        "",
+    ));
+    assert_eq!(
+        items(&events)[1..],
+        [
+            (Text, "title", None, "Notes"),
+            (Footnote, "", None, "One."),
+            (Paragraph, "", None, "After."),
+        ]
+    );
+}
+
+/// Only a heading that has a text puts what follows it one level deeper.
+#[test]
+fn an_empty_title_heads_nothing() {
+    for empty in ["<title/>", "<label> </label>", "<label/><title> </title>"] {
+        let events = parse(&article(
+            "",
+            "<p>B.</p>",
+            &format!("<app>{empty}<sec><title>U</title><p>M.</p></sec></app>"),
+        ));
+        assert_eq!(
+            items(&events)[1..],
+            [
+                (SectionHeader, "", Some(1), "U"),
+                (Paragraph, "", None, "M."),
+            ],
+            "{empty}"
+        );
+    }
+}
+
 #[test]
 fn a_heading_keeps_its_number() {
     let body = "<sec><label>2</label><title>Method</title>
@@ -252,7 +376,8 @@ fn a_heading_keeps_its_number() {
            <sec><label>2.4</label><title/><p>Empty title.</p></sec>
            <sec><title>No number</title></sec></sec>";
     let back = "<app><label>Appendix A</label><title>Data</title><p>Rows.</p></app>
-         <app><label>Appendix B</label><p>More.</p></app>";
+         <app><label>Appendix <italic>B</italic></label><title><bold>Raw</bold></title></app>
+         <app><label>Appendix C</label><p>More.</p></app>";
     let config = ParseConfig {
         emit_inline_spans: true,
         ..ParseConfig::default()
@@ -272,7 +397,8 @@ fn a_heading_keeps_its_number() {
             (SectionHeader, "", Some(2), "No number"),
             (SectionHeader, "app", Some(1), "Appendix A Data"),
             (Paragraph, "", None, "Rows."),
-            (SectionHeader, "app", Some(1), "Appendix B"),
+            (SectionHeader, "app", Some(1), "Appendix B Raw"),
+            (SectionHeader, "app", Some(1), "Appendix C"),
             (Paragraph, "", None, "More."),
         ]
     );
@@ -284,6 +410,14 @@ fn a_heading_keeps_its_number() {
     let range = step.spans[0].range.as_ref().expect("a range");
     assert_eq!((range.start, range.end), (8, 13), "{:?}", step.text);
     assert_eq!(step.element_name, "title");
+    let raw = texts.iter().find(|item| item.text == "Appendix B Raw");
+    let runs: Vec<_> = raw
+        .expect("the second appendix")
+        .spans
+        .iter()
+        .map(|span| span.range.as_ref().map(|range| (range.start, range.end)))
+        .collect();
+    assert_eq!(runs, [Some((9, 10)), Some((11, 14))]);
 }
 
 #[test]

@@ -10,38 +10,54 @@ use super::{CaptureKind, Driver, ParseError, PendingFigure, PendingGraphic, coll
 use crate::dialect;
 use crate::proto::v1 as pb;
 
+/// What a capture starts with, before any text of its element.
+#[derive(Default)]
+pub(super) struct Lead {
+    /// The number in front of a heading, with a space after it.
+    pub(super) text: String,
+    /// The inline runs of that number, measured in `text`.
+    pub(super) spans: Vec<pb::InlineSpan>,
+    /// Stack index of the block, other than a section, that this heads.
+    pub(super) heads: Option<usize>,
+}
+
 impl<R: BufRead> Driver<'_, R> {
-    /// Prepare the capture of a heading: mark the block it heads, so that
-    /// what is nested in the block counts one level more, and hand over the
-    /// number read just before it as the start of its text.
+    /// What the capture of an element starts with. A heading starts with the
+    /// number read just before it, and knows the block it heads, so that
+    /// what is nested in the block counts one level more once the heading
+    /// has a text. Every other capture starts empty.
     ///
     /// A number has no heading of its own yet, so its capture gets the role
-    /// and the level the heading would get. Every other capture starts empty
-    /// and unchanged.
-    pub(super) fn open_heading(
-        &mut self,
-        mut spec: dialect::Capture,
-        kind: CaptureKind,
-    ) -> (String, dialect::Capture) {
+    /// and the level the heading would get.
+    pub(super) fn open_heading(&mut self, spec: &mut dialect::Capture, kind: CaptureKind) -> Lead {
         if spec.label != pb::XmlItemLabel::SectionHeader {
-            return (String::new(), spec);
+            return Lead::default();
         }
         // This element's own frame is on top of the stack already. The title
         // of a box sits in the box's `caption`.
         let above = self.stack.len().saturating_sub(1);
-        let block = self.stack[..above]
-            .iter_mut()
-            .rev()
-            .find(|frame| frame.local != "caption");
-        if let Some(block) = block
-            && dialect::HEADED_BLOCKS.contains(&block.local.as_str())
-            && (kind == CaptureKind::Label || block.local == spec.role)
+        let mut heads = None;
+        if let Some(index) = self.stack[..above]
+            .iter()
+            .rposition(|frame| frame.local != "caption")
         {
-            block.headed = true;
-            spec.role.clone_from(&block.local);
+            let block = &self.stack[index].local;
+            if dialect::HEADED_BLOCKS.contains(&block.as_str())
+                && (kind == CaptureKind::Label || *block == spec.role)
+            {
+                heads = Some(index);
+                spec.role.clone_from(block);
+            }
         }
-        let number = self.pending_label.take().map(|label| label.text + " ");
-        (number.unwrap_or_default(), spec)
+        if spec.level.is_none() {
+            spec.level = Some(self.section_level(heads));
+        }
+        let (text, spans) = self
+            .pending_label
+            .take()
+            .map(|label| (label.text + " ", label.spans))
+            .unwrap_or_default();
+        Lead { text, spans, heads }
     }
 
     /// Before the element `local` opens: a number that was read is of no use
@@ -65,13 +81,17 @@ impl<R: BufRead> Driver<'_, R> {
     }
 
     /// Heading depth implied by how many section containers, and how many
-    /// other blocks with a heading, are open.
-    pub(super) fn section_level(&self) -> u32 {
+    /// other blocks with a heading, are open. `heads` is the open block that
+    /// the heading in question belongs to, if it is not a section.
+    fn section_level(&self, heads: Option<usize>) -> u32 {
         let containers = dialect::section_containers(self.dialect);
         let depth = self
             .stack
             .iter()
-            .filter(|f| f.headed || containers.contains(&f.local.as_str()))
+            .enumerate()
+            .filter(|(index, frame)| {
+                frame.headed || Some(*index) == heads || containers.contains(&frame.local.as_str())
+            })
             .count();
         u32::try_from(depth).unwrap_or(u32::MAX).max(1)
     }
@@ -130,7 +150,7 @@ impl<R: BufRead> Driver<'_, R> {
     }
 
     /// Emit the pictures held for the figure that just closed, with the
-    /// unambiguous alternative text attached.
+    /// unambiguous alternative text attached, and then its credit lines.
     pub(super) fn flush_pending_figure(&mut self) -> Result<(), ParseError> {
         let Some(figure) = self.figures.pop() else {
             return Ok(());
@@ -144,7 +164,24 @@ impl<R: BufRead> Driver<'_, R> {
             self.send(pb::parse_xml_response::Event::TextItem(item))?;
             self.counts.text_items += 1;
         }
+        for mut item in figure.credits {
+            item.index = self.next_index();
+            self.counts.text_items += 1;
+            self.send(pb::parse_xml_response::Event::TextItem(item))?;
+        }
         Ok(())
+    }
+
+    /// Hold the credit line of an open figure until its pictures are out.
+    /// Gives back every other item.
+    pub(super) fn hold_credit(&mut self, item: pb::TextItem) -> Option<pb::TextItem> {
+        if item.role == "attribution"
+            && let Some(figure) = self.figures.last_mut()
+        {
+            figure.credits.push(item);
+            return None;
+        }
+        Some(item)
     }
 }
 

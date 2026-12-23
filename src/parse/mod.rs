@@ -579,6 +579,10 @@ struct Capture {
     attributes: Vec<pb::Attribute>,
     /// Inline runs recognized inside this capture, in the order they opened.
     spans: Vec<SpanBuild>,
+    /// The runs of the text it started with (see [`jats::Lead`]).
+    lead_spans: Vec<pb::InlineSpan>,
+    /// The block it heads once it has a text (see [`jats::Lead`]).
+    heads: Option<usize>,
     /// The list this item belongs to, read off the open-element stack when
     /// the capture opens; only a list item ever has one.
     list: Option<ListPlacement>,
@@ -657,6 +661,8 @@ struct PendingFigure {
     /// Every `graphic` / `inline-graphic` seen under this figure, including
     /// ones that named no href and so produced no picture.
     graphics: Vec<PendingGraphic>,
+    /// The credit lines, which come after the pictures they are for.
+    credits: Vec<pb::TextItem>,
 }
 
 /// One graphic inside an open figure.

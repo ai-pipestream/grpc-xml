@@ -588,7 +588,8 @@ pub fn attribute_text(attrs: &Attrs) -> Option<String> {
 /// What the character data an element holds directly becomes, or `None`
 /// when the dialect maps elements through [`action`] instead.
 ///
-/// Only [`Dialect::Generic`] answers. Its rule knows no vocabulary, so it
+/// JATS answers for one element (see [`jats::jats_own_text`]) and
+/// [`Dialect::Generic`] for every one. The generic rule knows no vocabulary, so it
 /// keeps everything and names it: each element whose own text is not blank
 /// becomes a paragraph with `role` set to the element's local name, which is
 /// the only thing the document says about what the text is. Text a child
@@ -600,8 +601,10 @@ pub fn attribute_text(attrs: &Attrs) -> Option<String> {
 /// [`attribute_text`] instead, when it has attributes.
 #[must_use]
 pub fn own_text(dialect: Dialect, ctx: &ElementCtx<'_>) -> Option<Capture> {
-    if dialect != Dialect::Generic {
-        return None;
+    match dialect {
+        Dialect::Generic => {}
+        Dialect::Jats => return jats::jats_own_text(ctx),
+        _ => return None,
     }
     let label = if ctx.ancestors.depth() == 1 && ctx.local.eq_ignore_ascii_case("title") {
         pb::XmlItemLabel::Title

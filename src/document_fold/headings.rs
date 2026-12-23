@@ -32,13 +32,14 @@ impl DocumentFold {
     /// `path`, so the text after a box belongs to the section around it and
     /// a body without sections is not part of the abstract.
     pub(super) fn leave_blocks(&mut self, path: &str) {
-        let left = self.headings.iter().position(|open| {
-            open.block
-                .as_deref()
-                .is_some_and(|block| !is_in(path, block))
-        });
-        if let Some(left) = left {
-            self.headings.truncate(left);
+        // Blocks nest, so an element in the innermost one is in them all.
+        while let Some(innermost) = self.headings.iter().rposition(|open| open.block.is_some())
+            && let Some(block) = self.headings[innermost].block.as_deref()
+            && !is_in(path, block)
+        {
+            self.headings.truncate(innermost);
+            // A list in the block does not go on after it.
+            self.lists.clear();
         }
     }
 

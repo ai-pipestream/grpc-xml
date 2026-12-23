@@ -340,6 +340,7 @@ impl<R: BufRead> Driver<'_, R> {
                         depth: self.stack.len(),
                         fig_alts: Vec::new(),
                         graphics: Vec::new(),
+                        credits: Vec::new(),
                     });
                 }
             }
@@ -620,7 +621,9 @@ impl<R: BufRead> Driver<'_, R> {
             attributes: self.reportable_attributes(attrs),
             element_start: self.event_start,
             emitted: false,
-            attribute_text: dialect::attribute_text(attrs),
+            attribute_text: (self.dialect == Dialect::Generic)
+                .then(|| dialect::attribute_text(attrs))
+                .flatten(),
         }))
     }
 
@@ -685,6 +688,8 @@ impl<R: BufRead> Driver<'_, R> {
         let spec = own.spec.clone();
         let element_id = own.element_id.clone();
         let namespace = own.namespace.clone();
+        // A number in front of this text is not the start of it.
+        self.flush_label()?;
         let item = pb::TextItem {
             index: self.next_index(),
             label: label as i32,
@@ -720,16 +725,13 @@ impl<R: BufRead> Driver<'_, R> {
 
     pub(super) fn begin_capture(
         &mut self,
-        spec: dialect::Capture,
+        mut spec: dialect::Capture,
         namespace: &str,
         qname: &str,
         attrs: &Attrs,
         kind: CaptureKind,
     ) {
-        let (text, spec) = self.open_heading(spec, kind);
-        let level = spec.level.or_else(|| {
-            (spec.label == pb::XmlItemLabel::SectionHeader).then(|| self.section_level())
-        });
+        let lead = self.open_heading(&mut spec, kind);
         // Only a list item belongs to a list. A paragraph inside one is a
         // paragraph, and claiming a depth for it would say otherwise.
         let list = if spec.label == pb::XmlItemLabel::ListItem {
@@ -739,9 +741,11 @@ impl<R: BufRead> Driver<'_, R> {
         };
         self.capture = Some(Capture {
             depth: self.stack.len(),
-            spec: dialect::Capture { level, ..spec },
-            chars: text.chars().count(),
-            text,
+            spec,
+            chars: lead.text.chars().count(),
+            text: lead.text,
+            lead_spans: lead.spans,
+            heads: lead.heads,
             path: self.path(),
             element_id: attrs.get("id").map(str::to_owned),
             element_name: qname.to_owned(),
@@ -880,7 +884,11 @@ impl<R: BufRead> Driver<'_, R> {
         if text.is_empty() {
             return Ok(());
         }
-        let spans = Self::finish_spans(capture.spans, &text, &positions);
+        if let Some(block) = capture.heads.and_then(|index| self.stack.get_mut(index)) {
+            block.headed = true;
+        }
+        let mut spans = capture.lead_spans;
+        spans.extend(Self::finish_spans(capture.spans, &text, &positions));
         // The end tag has just been read, so the reader's position is one
         // past the last byte of the element.
         let byte_end = self.xml.buffer_position();
@@ -908,7 +916,7 @@ impl<R: BufRead> Driver<'_, R> {
             });
             return Ok(());
         }
-        let mut item = pb::TextItem {
+        let item = pb::TextItem {
             index: 0,
             label: capture.spec.label as i32,
             role: capture.spec.role,
@@ -940,6 +948,9 @@ impl<R: BufRead> Driver<'_, R> {
             self.pending_label = Some(item);
             return Ok(());
         }
+        let Some(mut item) = self.hold_credit(item) else {
+            return Ok(());
+        };
         item.index = self.next_index();
         self.counts.text_items += 1;
         self.send(pb::parse_xml_response::Event::TextItem(item))

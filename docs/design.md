@@ -100,9 +100,10 @@ header as its parent. `SectionHeaderItem.level` stays populated even though
 the nesting now says the same thing. Content that arrives before the first
 heading sits on `#/body`. A JATS heading outside a `sec` (an abstract, a
 box, an appendix, the acknowledgements) names its element in `role`, and
-ends with that element: text after a box belongs to the section around it,
-and a body without sections is not part of the abstract. Headings inside
-such an element are one level deeper than its own. The `label` of a section
+ends with that element: text and lists after a box belong to the section
+around it, and a body without sections is not part of the abstract. An
+element without a title and a label has no such heading, so sections in it
+last as they do everywhere: until the next heading. Headings inside such an element are one level deeper than its own. The `label` of a section
 or such an element is the start of its heading's text (`2.1 Scope`), and is
 the heading when no title follows. **No section `GroupItem`s**: the levels come from
 the parser rather than from tag names, so there is nothing to fill.
