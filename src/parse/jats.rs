@@ -172,10 +172,16 @@ impl<R: BufRead> Driver<'_, R> {
         Ok(())
     }
 
-    /// Hold the credit line of an open figure until its pictures are out.
-    /// Gives back every other item.
+    /// Hold the credit line of an open figure or of its picture until the
+    /// pictures are out. Gives back every other item, such as the source
+    /// line of a poem in the figure.
     pub(super) fn hold_credit(&mut self, item: pb::TextItem) -> Option<pb::TextItem> {
+        // The end tag of the credit line has been read, but its frame is
+        // still on the stack.
+        let above = self.stack.len().saturating_sub(1);
         if item.role == "attribution"
+            && let Some(parent) = self.stack[..above].last()
+            && matches!(parent.local.as_str(), "fig" | "graphic")
             && let Some(figure) = self.figures.last_mut()
         {
             figure.credits.push(item);

@@ -310,7 +310,9 @@ fn a_credit_line_follows_its_picture() {
     let events = parse(&article(
         "",
         "<sec><title>S</title><fig><label>Figure 1</label><caption><p>Cells.</p></caption>
-           <graphic href=\"a.png\"/><attrib>Courtesy of the lab.</attrib></fig><p>After.</p></sec>",
+           <graphic href=\"a.png\"/><attrib>Courtesy of the lab.</attrib></fig><p>After.</p></sec>
+         <sec><title>T</title><fig><verse-group><verse-line>Line.</verse-line>
+           <attrib>A poet.</attrib></verse-group><graphic href=\"b.png\"/></fig></sec>",
         "",
     ));
     let items = items(&events);
@@ -321,6 +323,10 @@ fn a_credit_line_follows_its_picture() {
             (Text, "attribution", None, "Courtesy of the lab."),
             (Caption, "", None, "Cells."),
             (Paragraph, "", None, "After."),
+            (SectionHeader, "", Some(1), "T"),
+            (Paragraph, "verse", None, "Line."),
+            (Text, "attribution", None, "A poet."),
+            (Label::Picture, "graphic", None, "b.png"),
         ]
     );
     let indexes: Vec<u64> = text_items(&events).iter().map(|item| item.index).collect();

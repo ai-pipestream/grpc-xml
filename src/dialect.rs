@@ -588,7 +588,7 @@ pub fn attribute_text(attrs: &Attrs) -> Option<String> {
 /// What the character data an element holds directly becomes, or `None`
 /// when the dialect maps elements through [`action`] instead.
 ///
-/// JATS answers for one element (see [`jats::jats_own_text`]) and
+/// JATS answers for one element (the words in the caption of a box) and
 /// [`Dialect::Generic`] for every one. The generic rule knows no vocabulary, so it
 /// keeps everything and names it: each element whose own text is not blank
 /// becomes a paragraph with `role` set to the element's local name, which is
