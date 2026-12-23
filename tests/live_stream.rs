@@ -674,3 +674,16 @@ async fn the_callers_deadline_ends_a_parse_waiting_for_a_client_that_does_not_re
     assert!(ended.message().contains("client to read"), "{ended}");
     assert!(seen.iter().all(|event| kind(event) != "status"));
 }
+
+#[tokio::test]
+async fn service_info_reports_both_queue_bounds() {
+    let service = grpc_xml::service::XmlGrpc::new().with_event_queue_bytes(16 * 1024);
+    let info = common::client_with(service)
+        .await
+        .get_service_info(pb::GetServiceInfoRequest {})
+        .await
+        .expect("service info")
+        .into_inner();
+    assert_eq!(info.max_chunk_bytes, 1024 * 1024);
+    assert_eq!(info.event_queue_bytes, 16 * 1024);
+}
