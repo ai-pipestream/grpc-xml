@@ -14,8 +14,8 @@ use quick_xml::name::ResolveResult;
 
 use super::{
     Capture, CaptureKind, Frame, ListPlacement, MAX_DEPTH, MAX_INLINE_SPANS,
-    MAX_OPEN_ELEMENTS_SHOWN, OwnText, ParseError, PendingCaption, PendingFigure, PendingGraphic,
-    SpanBuild, Step, attribute_value, collapse, collapse_positions, collapsed_range, convert_error,
+    MAX_OPEN_ELEMENTS_SHOWN, OwnText, ParseError, PendingCaption, PendingFigure, SpanBuild, Step,
+    attribute_value, collapse, collapse_positions, collapsed_range, convert_error,
     resolve_reference,
 };
 use crate::dialect::{self, Action, Attrs, ElementCtx};
@@ -287,6 +287,7 @@ impl<R: BufRead> Driver<'_, R> {
         if self.dialect == Dialect::Xbrl {
             return self.xbrl_start(namespace, local, qname, attrs);
         }
+        self.settle_label(local)?;
         // A child start tag ends the parent's current run of own text, so the
         // run goes out before anything the child produces.
         self.flush_own_text(self.event_start, false)?;
@@ -377,6 +378,11 @@ impl<R: BufRead> Driver<'_, R> {
                     attrs,
                     CaptureKind::Caption,
                 );
+            }
+            Action::Label => {
+                self.push_frame(local, qname);
+                let spec = dialect::Capture::new(pb::XmlItemLabel::SectionHeader, "");
+                self.begin_capture(spec, namespace, qname, attrs, CaptureKind::Label);
             }
             Action::Capture(spec) => {
                 self.push_frame(local, qname);
@@ -479,6 +485,7 @@ impl<R: BufRead> Driver<'_, R> {
         {
             self.flush_pending_figure()?;
         }
+        self.flush_label()?;
         if let Some(pending) = self.pending_caption.as_ref()
             && depth == pending.wrapper_depth
         {
@@ -719,6 +726,7 @@ impl<R: BufRead> Driver<'_, R> {
         attrs: &Attrs,
         kind: CaptureKind,
     ) {
+        let (text, spec) = self.open_heading(spec, kind);
         let level = spec.level.or_else(|| {
             (spec.label == pb::XmlItemLabel::SectionHeader).then(|| self.section_level())
         });
@@ -732,8 +740,8 @@ impl<R: BufRead> Driver<'_, R> {
         self.capture = Some(Capture {
             depth: self.stack.len(),
             spec: dialect::Capture { level, ..spec },
-            text: String::new(),
-            chars: 0,
+            chars: text.chars().count(),
+            text,
             path: self.path(),
             element_id: attrs.get("id").map(str::to_owned),
             element_name: qname.to_owned(),
@@ -900,8 +908,8 @@ impl<R: BufRead> Driver<'_, R> {
             });
             return Ok(());
         }
-        let item = pb::TextItem {
-            index: self.next_index(),
+        let mut item = pb::TextItem {
+            index: 0,
             label: capture.spec.label as i32,
             role: capture.spec.role,
             text,
@@ -928,6 +936,11 @@ impl<R: BufRead> Driver<'_, R> {
             words: Vec::new(),
             alt_text: None,
         };
+        if capture.kind == CaptureKind::Label {
+            self.pending_label = Some(item);
+            return Ok(());
+        }
+        item.index = self.next_index();
         self.counts.text_items += 1;
         self.send(pb::parse_xml_response::Event::TextItem(item))
     }
@@ -965,77 +978,6 @@ impl<R: BufRead> Driver<'_, R> {
         };
         self.counts.text_items += 1;
         self.send(pb::parse_xml_response::Event::TextItem(item))
-    }
-
-    /// Hold a graphic that sits inside an open JATS figure.
-    ///
-    /// Returns true when the graphic belongs to a figure, whether or not it
-    /// produced a picture: the figure still has to count it when it decides
-    /// whether a single rendition's `alt-text` is unambiguous.
-    fn hold_figure_graphic(&mut self, local: &str, item: Option<pb::TextItem>) -> bool {
-        if local != "graphic" && local != "inline-graphic" {
-            return false;
-        }
-        let Some(figure) = self.figures.last_mut() else {
-            return false;
-        };
-        // The graphic's frame is already on the stack, so its parent is the
-        // frame under it. A graphic under `alternatives` is not a direct
-        // child of the figure, and Docling does not take a fallback from it.
-        let direct = self
-            .stack
-            .len()
-            .checked_sub(2)
-            .and_then(|index| self.stack.get(index))
-            .is_some_and(|frame| frame.local == "fig");
-        figure.graphics.push(PendingGraphic {
-            direct,
-            alts: Vec::new(),
-            item,
-        });
-        true
-    }
-
-    /// Record one captured `alt-text` against the figure or graphic that
-    /// owns it. Nested `alt-text` that is not a direct child of either is
-    /// ignored, matching Docling's direct-child rule.
-    fn record_alt_text(&mut self, text: &str) {
-        let parent = self
-            .stack
-            .len()
-            .checked_sub(2)
-            .and_then(|index| self.stack.get(index))
-            .map(|frame| frame.local.as_str());
-        let Some(figure) = self.figures.last_mut() else {
-            return;
-        };
-        match parent {
-            Some("fig") => figure.fig_alts.push(text.to_owned()),
-            Some("graphic" | "inline-graphic") => {
-                if let Some(graphic) = figure.graphics.last_mut() {
-                    graphic.alts.push(text.to_owned());
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Emit the pictures held for the figure that just closed, with the
-    /// unambiguous alternative text attached.
-    fn flush_pending_figure(&mut self) -> Result<(), ParseError> {
-        let Some(figure) = self.figures.pop() else {
-            return Ok(());
-        };
-        let alt_text = figure_alt_text(&figure);
-        for mut graphic in figure.graphics {
-            let Some(mut item) = graphic.item.take() else {
-                continue;
-            };
-            item.alt_text.clone_from(&alt_text);
-            self.send(pb::parse_xml_response::Event::TextItem(item))?;
-            self.counts.text_items += 1;
-        }
-        Ok(())
     }
 
     // -------------------------------------------------------------- machinery
@@ -1177,6 +1119,7 @@ impl<R: BufRead> Driver<'_, R> {
             children: HashMap::new(),
             list,
             own: None,
+            headed: false,
         });
     }
 
@@ -1224,17 +1167,6 @@ impl<R: BufRead> Driver<'_, R> {
             }
         }
         path
-    }
-
-    /// Heading depth implied by how many section containers are open.
-    pub(super) fn section_level(&self) -> u32 {
-        let containers = dialect::section_containers(self.dialect);
-        let depth = self
-            .stack
-            .iter()
-            .filter(|f| containers.contains(&f.local.as_str()))
-            .count();
-        u32::try_from(depth).unwrap_or(u32::MAX).max(1)
     }
 
     /// Attributes to report on an item, if the caller asked for them.
@@ -1490,32 +1422,4 @@ pub(crate) fn schema_locations(attrs: &Attrs) -> Vec<pb::SchemaLocation> {
 fn is_xml_whitespace(text: &str) -> bool {
     text.bytes()
         .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
-}
-
-/// The unambiguous alternative text of one JATS figure, or `None`.
-///
-/// A single non-blank figure-level `alt-text` wins. Failing that, a single
-/// direct graphic's single `alt-text` is the fallback. Multiple alternatives
-/// or multiple renditions are not combined and not chosen among.
-fn figure_alt_text(figure: &PendingFigure) -> Option<String> {
-    let fig_text = unique_alt(&figure.fig_alts);
-    if fig_text.is_some() {
-        return fig_text;
-    }
-    if figure.fig_alts.len() > 1 {
-        return None;
-    }
-    if figure.graphics.len() == 1 && figure.graphics[0].direct {
-        return unique_alt(&figure.graphics[0].alts);
-    }
-    None
-}
-
-/// The one non-blank alternative, when the source stated exactly one.
-fn unique_alt(alts: &[String]) -> Option<String> {
-    if alts.len() != 1 {
-        return None;
-    }
-    let text = collapse(&alts[0]);
-    (!text.is_empty()).then_some(text)
 }

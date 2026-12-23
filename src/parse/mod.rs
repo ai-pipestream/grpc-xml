@@ -35,6 +35,7 @@ use crate::sniff::{self, Dialect};
 mod driver;
 mod encoding;
 mod island;
+mod jats;
 pub(crate) mod meta;
 mod repair;
 mod table;
@@ -477,6 +478,7 @@ fn drive<R: BufRead>(
         island: None,
         pending_caption: None,
         figures: Vec::new(),
+        pending_label: None,
         fact: None,
         contexts: HashMap::new(),
         units: HashMap::new(),
@@ -503,6 +505,9 @@ struct Frame {
     /// The element's own character data being collected, for a dialect that
     /// maps it through [`dialect::own_text`]. `None` for every other element.
     own: Option<Box<OwnText>>,
+    /// True for a block other than a section that has a heading, which
+    /// makes the headings inside it one level deeper.
+    headed: bool,
 }
 
 /// The character data an element holds directly, between its child
@@ -594,6 +599,8 @@ enum CaptureKind {
     Caption,
     /// JATS `alt-text` attached to the enclosing figure.
     AltText,
+    /// The number of a heading, waiting for its title.
+    Label,
 }
 
 /// Where a list item sits: the nesting depth of its list and whether that
@@ -737,6 +744,9 @@ struct Driver<'a, R: BufRead> {
     /// Open JATS figures, innermost last. A picture inside a `fig` is held
     /// until the figure closes so its `alt-text` can be attached.
     figures: Vec<PendingFigure>,
+    /// The number of the heading that comes next, as the item it becomes
+    /// when no title follows it.
+    pending_label: Option<pb::TextItem>,
     fact: Option<PendingFact>,
     contexts: HashMap<String, pb::XbrlContext>,
     units: HashMap<String, pb::XbrlUnit>,
