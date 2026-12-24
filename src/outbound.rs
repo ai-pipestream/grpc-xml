@@ -247,15 +247,7 @@ impl EventQueue {
         }
         if let Some(idle_since) = idle_since {
             let held = waiting.held;
-            let makes_room = idle_since == waiting.taken
-                && self
-                    .metrics
-                    .event_bytes_finished
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |all| {
-                        (all > self.backlog).then(|| all - held)
-                    })
-                    .is_ok();
-            if !makes_room {
+            if idle_since != waiting.taken || !self.leave_backlog(held) {
                 return false;
             }
             waiting.finished = false;
@@ -284,6 +276,24 @@ impl EventQueue {
         }
         drop(dropped);
         true
+    }
+
+    /// Take `held` bytes off the backlog if it is past its bound.
+    fn leave_backlog(&self, held: u64) -> bool {
+        let backlog = &self.metrics.event_bytes_finished;
+        let mut all = backlog.load(Ordering::Relaxed);
+        while all > self.backlog {
+            match backlog.compare_exchange_weak(
+                all,
+                all - held,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(changed) => all = changed,
+            }
+        }
+        false
     }
 
     /// Wait until the client has taken everything or left. The parse has ended
@@ -551,6 +561,13 @@ mod tests {
         queue.metrics.event_bytes_waiting.load(Ordering::Relaxed)
     }
 
+    /// Neither counter keeps what a call has given back.
+    fn assert_nothing_waits(queue: &EventQueue) {
+        assert_eq!(held(queue), 0);
+        let finished = &queue.metrics.event_bytes_finished;
+        assert_eq!(finished.load(Ordering::Relaxed), 0);
+    }
+
     async fn ending(stream: &mut ParseStream) -> (usize, Option<Status>) {
         let mut events = 0;
         while let Some(item) = stream.next().await {
@@ -577,7 +594,7 @@ mod tests {
             .await
             .expect("the deadline ends the wait, not the stall window");
         assert_eq!(queue.metrics.parses_unread.load(Ordering::Relaxed), 1);
-        assert_eq!(held(&queue), 0);
+        assert_nothing_waits(&queue);
         let (events, status) = ending(&mut stream).await;
         assert_eq!(events, 0, "a parse whose events are gone has no trailer");
         assert_eq!(status.expect("a status").code(), Code::DeadlineExceeded);
@@ -601,7 +618,7 @@ mod tests {
             .await
             .expect("the window ends")
             .expect("settle");
-        assert_eq!(held(&queue), 0);
+        assert_nothing_waits(&queue);
         let (events, status) = ending(&mut stream).await;
         assert_eq!(events, 0);
         assert_eq!(
@@ -663,7 +680,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), queue.settle())
             .await
             .expect("more waits than there is room for");
-        assert_eq!(held(&queue), 0);
+        assert_nothing_waits(&queue);
         assert_eq!(ending(&mut stream).await.0, 0);
 
         let (queue, mut stream) = queue_with_backlog(stall, None, 128 * 1024);
@@ -672,7 +689,7 @@ mod tests {
             Delivery::Sent
         ));
         assert!(stream.next().await.expect("an event").is_ok());
-        assert_eq!(held(&queue), 0);
+        assert_nothing_waits(&queue);
         assert_eq!(queue.bytes.available_permits(), queue.capacity);
     }
 
@@ -730,7 +747,7 @@ mod tests {
             .await
             .expect("no reason to wait");
         assert!(ended.elapsed() < stall / 2);
-        assert_eq!(held(&queue), 0);
+        assert_nothing_waits(&queue);
     }
 
     /// A client may upload everything before it reads, and a parse may find
@@ -765,7 +782,7 @@ mod tests {
             .expect("the wait ends with the last event")
             .expect("settle");
         queue.abandon(Status::internal("too late to matter"), None);
-        assert_eq!(held(&queue), 0);
+        assert_nothing_waits(&queue);
 
         let (queue, stream) = self::queue(STALL, None);
         assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
@@ -777,7 +794,7 @@ mod tests {
             .await
             .expect("the wait ends with the client")
             .expect("settle");
-        assert_eq!(held(&queue), 0);
+        assert_nothing_waits(&queue);
         assert!(matches!(deliver(&queue, text(1)).await, Delivery::Gone));
     }
 
@@ -793,7 +810,7 @@ mod tests {
             .expect("read");
         assert_eq!((events, status.expect("a status").message()), (0, "gone"));
         assert!(matches!(deliver(&queue, text(1)).await, Delivery::Gone));
-        assert_eq!(held(&queue), 0);
+        assert_nothing_waits(&queue);
     }
 
     #[tokio::test]

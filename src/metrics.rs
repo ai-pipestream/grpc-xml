@@ -15,8 +15,9 @@ use std::time::Duration;
 use crate::sniff::Dialect;
 
 /// Every counter the server keeps. All are monotonic but
-/// `event_bytes_waiting` and `event_bytes_finished`, which also go down, and all are read without
-/// synchronization, so a printed line can be a few events stale.
+/// `event_bytes_waiting` and `event_bytes_finished`, which also go down, and
+/// all are read without synchronization, so a printed line can be a few
+/// events stale.
 #[derive(Debug, Default)]
 pub struct Metrics {
     /// Parses admitted.
