@@ -3,9 +3,9 @@
 //! The `ai.pipestream.xml.v1.XmlParseService` implementation.
 //!
 //! The shape is the one the fleet's Rust collectors converge on: request
-//! chunks are forwarded into a bounded channel, a blocking task pulls them
-//! through the parser as a `Read`, and parse events go back over a queue
-//! bounded in bytes that the client drains. Both bounds are small, which is
+//! chunks are forwarded into a queue bounded in bytes, a blocking task pulls
+//! them through the parser as a `Read`, and parse events go back over a
+//! queue bounded in bytes that the client drains. Both bounds are small, which is
 //! what makes backpressure real: a client that stops reading stops the
 //! parse rather than filling the server's heap with a document it is not
 //! collecting. The event queue is bounded in bytes rather than in events so
@@ -34,6 +34,10 @@ use tokio::time::Sleep;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::inbound::{
+    INBOUND_QUEUE_BYTES, MAX_CHUNK_BYTES, MESSAGE_ALLOWANCE_BYTES, QueuedChunk, request_error,
+    within_limit,
+};
 use crate::metrics::Metrics;
 use crate::parse::{self, CAP_MARKER, InputStats, ParseConfig, ParseError};
 use crate::proto::v1 as pb;
@@ -54,16 +58,15 @@ pub const CEILING_MAX_DOCUMENT_MIB: u32 = 1024;
 /// Default number of parses admitted at once.
 pub const DEFAULT_MAX_CONCURRENT_PARSES: usize = 64;
 
-/// Bound of the chunk channel from the request stream into the parser.
-const CHUNK_CHANNEL_BOUND: usize = 8;
-
 /// Default bound, in encoded bytes, of the events queued for one client.
 ///
 /// Small events are most of a stream, so a bound in events made a client
 /// that uploads everything before reading stall after a few dozen of them.
 /// A bound in bytes holds the events of a typical document whole while
 /// still capping what one parse can make the server hold for a client that
-/// is not reading: 64 parses at 4 MiB each is 256 MiB at worst.
+/// is not reading: 64 parses at 4 MiB each is 256 MiB of encoded events.
+/// Decoded they take more, and those of a call that ended at its deadline
+/// stay until the client reads them or leaves.
 pub const DEFAULT_EVENT_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default for how long the parser waits on a client that is not draining
@@ -171,6 +174,7 @@ impl XmlGrpc {
     #[must_use]
     pub fn into_service(self) -> XmlParseServiceServer<Self> {
         XmlParseServiceServer::new(self)
+            .max_decoding_message_size(MAX_CHUNK_BYTES + MESSAGE_ALLOWANCE_BYTES)
     }
 
     /// The counters this service updates.
@@ -242,8 +246,9 @@ impl XmlParseService for XmlGrpc {
                     "empty ParseXml request stream; the first message must set `options`",
                 ));
             }
-            Err(status) => return Err(status),
+            Err(status) => return Err(request_error(status)),
         };
+        within_limit(&options.taxonomy)?;
         let permit = self.admit()?;
 
         let dialect = pb::XmlDialect::try_from(options.dialect).map_err(|_| {
@@ -265,13 +270,14 @@ impl XmlParseService for XmlGrpc {
 
         self.metrics.parses_started.fetch_add(1, Ordering::Relaxed);
 
-        let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<u8>>(CHUNK_CHANNEL_BOUND);
+        let (chunk_tx, chunk_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let queue = EventQueue {
             tx: event_tx,
             bytes: Arc::new(Semaphore::new(timeouts.event_queue_bytes)),
             capacity: timeouts.event_queue_bytes,
             stall: timeouts.consumer_stall,
+            deadline,
         };
         let stream = ParseStream::new(event_rx, Arc::clone(&queue.bytes), stats.clone());
         let forward_tx = queue.tx.clone();
@@ -330,6 +336,8 @@ impl XmlParseService for XmlGrpc {
             max_concurrent_parses: u32::try_from(self.max_concurrent_parses).unwrap_or(u32::MAX),
             // Compiled in, not configured: see `crate::security`.
             entity_expansion_disabled: true,
+            max_chunk_bytes: u32::try_from(MAX_CHUNK_BYTES).unwrap_or(u32::MAX),
+            event_queue_bytes: u32::try_from(self.timeouts.event_queue_bytes).unwrap_or(u32::MAX),
             // Frontend advertisement for the shared demo shell; the values
             // are part of the contract, not configuration.
             ui: Some(pb::UiInfo {
@@ -349,7 +357,7 @@ impl XmlParseService for XmlGrpc {
 /// exists and the path is byte for byte what it was.
 fn run_parse(
     handle: &tokio::runtime::Handle,
-    chunk_rx: mpsc::Receiver<Vec<u8>>,
+    chunk_rx: mpsc::UnboundedReceiver<QueuedChunk>,
     queue: &EventQueue,
     config: &ParseConfig,
     stats: &InputStats,
@@ -358,15 +366,15 @@ fn run_parse(
     let reader =
         io::BufReader::with_capacity(64 * 1024, ChannelReader::new(chunk_rx, stats.clone()));
     let mut events = 0u64;
-    let mut stalled = false;
+    let mut gave_up = None;
     let mut emit = |event: pb::ParseXmlResponse| {
         let sent = match queue.deliver(handle, event) {
             Delivery::Sent => true,
-            Delivery::Stalled => {
-                stalled = true;
+            Delivery::Gone => false,
+            refused @ (Delivery::Stalled | Delivery::DeadlineExceeded) => {
+                gave_up = Some(refused);
                 false
             }
-            Delivery::Gone => false,
         };
         if sent {
             events += 1;
@@ -374,10 +382,17 @@ fn run_parse(
         sent
     };
 
-    let result = parse::parse(reader, config, stats, &mut emit);
+    let mut result = parse::parse(reader, config, stats, &mut emit);
+    if matches!(result, Err(ParseError::ConsumerGone))
+        && matches!(gave_up, Some(Delivery::DeadlineExceeded))
+    {
+        result = Err(ParseError::DeadlineExceeded(
+            "the request deadline passed while events waited for the client to read".to_owned(),
+        ));
+    }
     match result {
         Ok(dialect) => metrics.record_success(dialect, stats.bytes(), events),
-        Err(ParseError::ConsumerGone) if stalled => {
+        Err(ParseError::ConsumerGone) if matches!(gave_up, Some(Delivery::Stalled)) => {
             metrics.parses_failed.fetch_add(1, Ordering::Relaxed);
             // The client is still connected and has not read for the whole
             // stall window. Ending the stream without a status would close
@@ -420,12 +435,13 @@ fn run_parse(
 /// never reach the status that says why the parse ended.
 fn forward_chunks(
     mut requests: Streaming<pb::ParseXmlRequest>,
-    chunk_tx: mpsc::Sender<Vec<u8>>,
+    chunk_tx: mpsc::UnboundedSender<QueuedChunk>,
     forward_tx: mpsc::UnboundedSender<Queued>,
     input_idle: Duration,
     deadline: Option<Instant>,
     limit_bytes: u64,
 ) {
+    let budget = Arc::new(Semaphore::new(INBOUND_QUEUE_BYTES));
     tokio::spawn(async move {
         loop {
             let deadline_passed = async {
@@ -457,7 +473,15 @@ fn forward_chunks(
                         if chunk.is_empty() {
                             continue;
                         }
-                        if chunk_tx.send(chunk).await.is_err() {
+                        if let Err(refusal) = within_limit(&chunk) {
+                            let _ = forward_tx.send(Queued::failure(refusal));
+                            break;
+                        }
+                        let queued = tokio::select! {
+                            queued = QueuedChunk::admit(chunk, &budget) => queued,
+                            () = chunk_tx.closed() => None,
+                        };
+                        if queued.is_none_or(|queued| chunk_tx.send(queued).is_err()) {
                             discard_upload(&mut requests, input_idle, limit_bytes).await;
                             break;
                         }
@@ -477,7 +501,7 @@ fn forward_chunks(
                 },
                 Ok(None) => break,
                 Err(transport) => {
-                    let _ = forward_tx.send(Queued::failure(transport));
+                    let _ = forward_tx.send(Queued::failure(request_error(transport)));
                     break;
                 }
             }
@@ -569,6 +593,8 @@ struct EventQueue {
     bytes: Arc<Semaphore>,
     capacity: usize,
     stall: Duration,
+    /// When the caller's deadline passes, if it stated one.
+    deadline: Option<Instant>,
 }
 
 /// What became of one event the parse tried to send.
@@ -576,6 +602,8 @@ enum Delivery {
     Sent,
     /// The client is still connected and took nothing for the stall window.
     Stalled,
+    /// The caller's deadline passed while the event waited.
+    DeadlineExceeded,
     /// The client is gone.
     Gone,
 }
@@ -586,15 +614,24 @@ impl EventQueue {
     /// The event waits for its encoded size in queue bytes, which is real
     /// backpressure for a client that is merely slow, and the wait is bounded
     /// by the stall window, which is an exit for one that has stopped reading
-    /// without closing the stream. An event larger than the whole queue waits
-    /// for the queue to empty and then goes alone.
+    /// without closing the stream. The caller's deadline ends the wait too:
+    /// the stall window can be far longer than what is left of it. An event
+    /// larger than the whole queue waits for the queue to empty and then goes
+    /// alone.
     fn deliver(&self, handle: &tokio::runtime::Handle, event: pb::ParseXmlResponse) -> Delivery {
         let cost = u32::try_from(event.encoded_len().clamp(1, self.capacity)).unwrap_or(u32::MAX);
         let permit = handle.block_on(async {
-            tokio::time::timeout(self.stall, self.bytes.acquire_many(cost)).await
+            let stalls = tokio::time::Instant::now() + self.stall;
+            let (gives_up, refusal) = match self.deadline.map(tokio::time::Instant::from) {
+                Some(deadline) if deadline < stalls => (deadline, Delivery::DeadlineExceeded),
+                _ => (stalls, Delivery::Stalled),
+            };
+            tokio::time::timeout_at(gives_up, self.bytes.acquire_many(cost))
+                .await
+                .map_err(|_| refusal)
         });
         match permit {
-            Err(_) => Delivery::Stalled,
+            Err(refusal) => refusal,
             // The stream closes the semaphore when the client goes away.
             Ok(Err(_)) => Delivery::Gone,
             Ok(Ok(permit)) => {
@@ -759,14 +796,16 @@ fn status_for(error: &ParseError) -> Status {
 /// crossing is also recorded in [`InputStats::capped`] for the driver to read
 /// back.
 struct ChannelReader {
-    rx: mpsc::Receiver<Vec<u8>>,
-    current: Option<(Vec<u8>, usize)>,
+    rx: mpsc::UnboundedReceiver<QueuedChunk>,
+    /// The chunk being read and how much of it is. It is dropped with its
+    /// last byte, which is what lets the next chunks in.
+    current: Option<(QueuedChunk, usize)>,
     received: u64,
     stats: InputStats,
 }
 
 impl ChannelReader {
-    fn new(rx: mpsc::Receiver<Vec<u8>>, stats: InputStats) -> Self {
+    fn new(rx: mpsc::UnboundedReceiver<QueuedChunk>, stats: InputStats) -> Self {
         Self {
             rx,
             current: None,
@@ -783,19 +822,19 @@ impl Read for ChannelReader {
         }
         loop {
             if let Some((chunk, consumed)) = &mut self.current {
-                if *consumed < chunk.len() {
-                    let n = (chunk.len() - *consumed).min(buf.len());
-                    buf[..n].copy_from_slice(&chunk[*consumed..*consumed + n]);
-                    *consumed += n;
-                    self.stats.consumed.fetch_add(n as u64, Ordering::Relaxed);
-                    return Ok(n);
+                let rest = &chunk.bytes[*consumed..];
+                let n = rest.len().min(buf.len());
+                buf[..n].copy_from_slice(&rest[..n]);
+                *consumed += n;
+                self.stats.consumed.fetch_add(n as u64, Ordering::Relaxed);
+                if *consumed == chunk.bytes.len() {
+                    self.current = None;
                 }
-                self.current = None;
+                return Ok(n);
             }
             match self.rx.blocking_recv() {
-                Some(chunk) if chunk.is_empty() => {}
                 Some(chunk) => {
-                    self.received += chunk.len() as u64;
+                    self.received += chunk.bytes.len() as u64;
                     if self.received > self.stats.limit_bytes {
                         self.stats.capped.store(true, Ordering::Relaxed);
                         return Err(io::Error::other(CAP_MARKER));

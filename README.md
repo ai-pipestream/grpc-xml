@@ -88,7 +88,9 @@ sequenceDiagram
 ```
 
 **Request.** The first frame sets `options`; every frame after it carries a
-`chunk` of document bytes, concatenated in stream order.
+`chunk` of document bytes, concatenated in stream order. A chunk is at most
+1 MiB, and so are the options with their `taxonomy`; `GetServiceInfo` reports
+the limit as `max_chunk_bytes`.
 
 | Option | Meaning |
 |---|---|
@@ -128,7 +130,7 @@ event:
 
 | Condition | Code |
 |---|---|
-| Over the byte cap, or past the concurrency limit | `RESOURCE_EXHAUSTED` |
+| Over the byte cap, a request message over 1 MiB, or past the concurrency limit | `RESOURCE_EXHAUSTED` |
 | Malformed, truncated, entity-declaring, ambiguous, nested deeper than 1024 elements, or with anything but whitespace, comments and processing instructions after the root element (a concatenation of documents included) | `INVALID_ARGUMENT` |
 | A ZIP or gzip payload that is not a DCLX or METS-GBS archive | `UNIMPLEMENTED` |
 | The `grpc-timeout` deadline passed, no request message for 30 s, or nothing read for 30 s while 4 MiB of events waited | `DEADLINE_EXCEEDED` |
@@ -231,10 +233,10 @@ is the whole policy:
   with no tmpfs.
 - **Bounded.** A byte cap enforced by the reader, so it trips on the chunk
   that crosses it rather than after the upload finishes; a cap on concurrent
-  parses, refused rather than queued; small bounded channels in both
-  directions, so a client that stops reading stops the parse. For the
-  archive dialects the same cap also counts every byte *inflated* out of the
-  archive, while it is inflating and without trusting any member header's
+  parses, refused rather than queued; queues bounded in bytes in both
+  directions (2 MiB of chunks, 4 MiB of events), so a client that stops
+  reading stops the parse. For the archive dialects the same cap also counts
+  every byte *inflated* out of the archive, while it is inflating and without trusting any member header's
   claimed size, because a decompression bomb is small on the wire by
   construction.
 

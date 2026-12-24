@@ -527,3 +527,168 @@ async fn repaired_text_still_streams_before_the_upload_finishes() {
         status.warnings
     );
 }
+
+// ------------------------------------------------------- bounds of a parse
+
+/// One request message with a chunk of `len` bytes of a JATS paragraph.
+fn padding(len: usize) -> pb::ParseXmlRequest {
+    pb::ParseXmlRequest {
+        payload: Some(pb::parse_xml_request::Payload::Chunk(vec![b'x'; len])),
+    }
+}
+
+/// Open a paragraph, fill it with one chunk of `len` bytes, and close it.
+async fn parse_with_chunk_of(len: usize) -> Result<Vec<pb::ParseXmlResponse>, tonic::Status> {
+    let client = client().await;
+    let parse = LiveParse::start(&client, options()).await;
+    parse
+        .send(&format!("{BIG_JATS_HEAD}      <p id=\"p0\">"))
+        .await;
+    // A refused message ends the call, so what follows it may not go out.
+    let sent = parse.requests.send(padding(len)).await.is_ok()
+        && parse
+            .requests
+            .send(pb::ParseXmlRequest {
+                payload: Some(pb::parse_xml_request::Payload::Chunk(
+                    format!("</p>\n{BIG_JATS_TAIL}").into_bytes(),
+                )),
+            })
+            .await
+            .is_ok();
+    let LiveParse {
+        requests,
+        mut events,
+    } = parse;
+    drop(requests);
+    let (seen, ended) = drain(&mut events).await;
+    ended?;
+    assert!(sent, "a call that succeeds took the whole upload");
+    Ok(seen)
+}
+
+#[tokio::test]
+async fn a_chunk_over_the_limit_is_refused_and_one_at_the_limit_is_not() {
+    const LIMIT: usize = 1024 * 1024;
+
+    for len in [LIMIT / 2, LIMIT] {
+        let events = parse_with_chunk_of(len).await.expect("within the limit");
+        assert_eq!(status(&events).counts.as_ref().unwrap().text_items, 4);
+    }
+    // One byte over is refused by the service, twice the limit by the
+    // transport, with the same status.
+    for len in [LIMIT + 1, 2 * LIMIT] {
+        let refused = parse_with_chunk_of(len).await.expect_err("over the limit");
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused}");
+        assert!(
+            refused.message().contains("at most 1048576 bytes"),
+            "{refused}"
+        );
+    }
+
+    // The options are a request message too, and are read before the parse
+    // starts, on a path of their own.
+    for len in [LIMIT + 1, 2 * LIMIT] {
+        let refused = common::parse(
+            &client().await,
+            common::JATS,
+            pb::ParseOptions {
+                taxonomy: vec![0; len],
+                ..options()
+            },
+        )
+        .await
+        .expect_err("options over the limit");
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused}");
+    }
+}
+
+/// What the server takes from a client that does not read its events depends
+/// on bytes, not on the size of the client's chunks.
+#[tokio::test]
+async fn a_parse_that_waits_takes_a_bounded_part_of_the_upload() {
+    const CHUNK: usize = 1024 * 1024;
+
+    let client =
+        common::client_with(grpc_xml::service::XmlGrpc::new().with_event_queue_bytes(16 * 1024))
+            .await;
+    let parse = LiveParse::start(&client, options()).await;
+    let document = big_jats(250_000);
+    assert!(document.len() > 24 * CHUNK, "{}", document.len());
+    let mut taken = 0;
+    for chunk in document.as_bytes().chunks(CHUNK) {
+        let frame = pb::ParseXmlRequest {
+            payload: Some(pb::parse_xml_request::Payload::Chunk(chunk.to_vec())),
+        };
+        let sent = tokio::time::timeout(Duration::from_secs(2), parse.requests.send(frame)).await;
+        let Ok(sent) = sent else { break };
+        sent.expect("the call is open");
+        taken += 1;
+    }
+    // The client's own channel holds four, the transport and the queue about
+    // two each, and the parse has read one or two before its events filled
+    // theirs.
+    assert!(taken <= 12, "{taken} chunks of 1 MiB went out");
+}
+
+#[tokio::test]
+async fn the_callers_deadline_ends_a_parse_waiting_for_a_client_that_does_not_read() {
+    let client = common::client_with(
+        grpc_xml::service::XmlGrpc::new()
+            .with_max_concurrent_parses(1)
+            .with_event_queue_bytes(16 * 1024)
+            .with_consumer_stall(Duration::from_secs(30)),
+    )
+    .await;
+    // The rest of the upload fits the queues, so it completes and only the
+    // wait for the client is left to notice the deadline.
+    let requests = common::frames(&big_jats(12_000), options(), 256 * 1024);
+    let mut request = tonic::Request::new(tokio_stream::iter(requests));
+    request.set_timeout(Duration::from_secs(3));
+    let started = Instant::now();
+    let mut events = client
+        .clone()
+        .parse_xml(request)
+        .await
+        .expect("open stream")
+        .into_inner();
+    let first = events.message().await.expect("an event").expect("an event");
+    assert_eq!(kind(&first), "info");
+
+    // The slot comes back although the first client still holds its stream.
+    loop {
+        match common::parse(&client, common::JATS, options()).await {
+            Ok(_) => break,
+            Err(status) if status.code() == tonic::Code::ResourceExhausted => {
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "the parse outlives its deadline"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(status) => panic!("{status}"),
+        }
+    }
+    assert!(
+        started.elapsed() >= Duration::from_millis(2900),
+        "the parse was still waiting when the deadline passed"
+    );
+
+    let (seen, ended) = drain(&mut events).await;
+    let ended = ended.expect_err("the stream says why it ended");
+    assert_eq!(ended.code(), tonic::Code::DeadlineExceeded, "{ended}");
+    assert!(ended.message().contains("client to read"), "{ended}");
+    assert!(seen.iter().all(|event| kind(event) != "status"));
+}
+
+#[tokio::test]
+async fn service_info_reports_both_queue_bounds() {
+    let service = grpc_xml::service::XmlGrpc::new().with_event_queue_bytes(16 * 1024);
+    let info = common::client_with(service)
+        .await
+        .get_service_info(pb::GetServiceInfoRequest {})
+        .await
+        .expect("service info")
+        .into_inner();
+    assert_eq!(info.max_chunk_bytes, 1024 * 1024);
+    assert_eq!(info.event_queue_bytes, 16 * 1024);
+}
