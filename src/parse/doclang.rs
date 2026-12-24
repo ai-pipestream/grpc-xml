@@ -49,6 +49,8 @@ pub(super) struct Geometry {
     /// The open `picture` elements, innermost last. Their boxes follow their
     /// start tags.
     pictures: Vec<Picture>,
+    /// True while one of them may hold an item back.
+    pictures_wait: bool,
 }
 
 impl Geometry {
@@ -64,6 +66,7 @@ impl Geometry {
             converted: false,
             held: Vec::new(),
             pictures: Vec::new(),
+            pictures_wait: false,
         }
     }
 
@@ -237,9 +240,11 @@ impl<R: BufRead> Driver<'_, R> {
     /// a box. The error is the one to report, not a client that has gone
     /// meanwhile.
     pub(super) fn deliver_held_back(&mut self) {
+        // The pictures first: in the head they join what waits there, behind
+        // what came before them.
         let _ = self
-            .end_doclang_head()
-            .and_then(|()| self.send_held_pictures());
+            .send_held_pictures()
+            .and_then(|()| self.end_doclang_head());
     }
 
     /// What has to happen before an event goes out. Items of open pictures
@@ -291,6 +296,7 @@ impl<R: BufRead> Driver<'_, R> {
         item: Option<pb::TextItem>,
     ) -> Result<(), ParseError> {
         if local != "src" {
+            self.geometry.pictures_wait |= item.is_some();
             self.geometry.pictures.push(Picture {
                 depth: self.stack.len(),
                 corners: Corners::default(),
@@ -317,6 +323,9 @@ impl<R: BufRead> Driver<'_, R> {
     /// Send the items open pictures wait with, the outermost first. Their
     /// heads are over with that.
     fn send_held_pictures(&mut self) -> Result<(), ParseError> {
+        if !std::mem::take(&mut self.geometry.pictures_wait) {
+            return Ok(());
+        }
         let mut ready = Vec::new();
         for picture in &mut self.geometry.pictures {
             if let Some(item) = picture.held.take() {

@@ -364,6 +364,7 @@ async fn a_page_break_that_holds_something_says_it_was_skipped() {
         ("<text>words</text>", true),
         ("&#65;", true),
         ("&#32;", false),
+        ("&unknown;", true),
         ("<x/>", true),
         ("<![CDATA[words]]>", true),
     ] {
@@ -780,13 +781,13 @@ async fn a_box_converted_before_the_grid_is_known_is_dropped() {
 async fn a_document_that_breaks_off_delivers_what_came_before() {
     let client = client().await;
     let box_at = at([1, 2, 3, 4]);
-    for (xml, item) in [
-        (format!("<head><title>{box_at}t</title>"), "t"),
-        (format!("<picture uri=\"a.png\">{box_at}"), "a.png"),
-        (
-            format!("<picture uri=\"a.png\">{box_at}<layer><picture>"),
-            "a.png",
-        ),
+    let title = format!("<head><title>{box_at}t</title>");
+    let picture = format!("<picture uri=\"a.png\">{box_at}");
+    for (xml, items) in [
+        (title.clone(), vec!["t"]),
+        (picture.clone(), vec!["a.png"]),
+        (format!("{picture}<layer><picture>"), vec!["a.png"]),
+        (format!("{title}{picture}"), vec!["t", "a.png"]),
     ] {
         let parse = common::LiveParse::start(&client, options()).await;
         parse.send(&format!("<doclang version=\"0.7\">{xml}")).await;
@@ -805,6 +806,10 @@ async fn a_document_that_breaks_off_delivers_what_came_before() {
         };
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert_eq!(pages(&seen), [grid(1)]);
-        assert_eq!(placed(&seen), [(item, Some(1), Some((1.0, 2.0, 3.0, 4.0)))]);
+        let expected: Vec<_> = items
+            .into_iter()
+            .map(|item| (item, Some(1), Some((1.0, 2.0, 3.0, 4.0))))
+            .collect();
+        assert_eq!(placed(&seen), expected, "{xml}");
     }
 }
