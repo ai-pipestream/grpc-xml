@@ -811,18 +811,19 @@ async fn unread_calls_cannot_pile_up_events() {
     }
     let load =
         |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
-    while load(&metrics.event_bytes_waiting) > (SLOTS * QUEUE) as u64
+    while load(&metrics.parses_ok) < CALLS as u64
+        || load(&metrics.event_bytes_finished) > (SLOTS * QUEUE) as u64
         || load(&metrics.parses_unread) == 0
     {
         assert!(
             started.elapsed() < Duration::from_secs(60),
-            "{} bytes wait, {} calls lost theirs",
-            load(&metrics.event_bytes_waiting),
+            "{} parses ended, {} bytes wait, {} calls lost theirs",
+            load(&metrics.parses_ok),
+            load(&metrics.event_bytes_finished),
             load(&metrics.parses_unread)
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(load(&metrics.parses_ok), CALLS as u64);
     let mut lost = 0;
     for mut events in unread {
         let (seen, ended) = drain(&mut events).await;
