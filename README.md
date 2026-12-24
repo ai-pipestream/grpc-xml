@@ -234,9 +234,9 @@ is the whole policy:
 - **Bounded.** A byte cap enforced by the reader, so it trips on the chunk
   that crosses it rather than after the upload finishes; a cap on concurrent
   parses, refused rather than queued; queues bounded in bytes in both
-  directions (1 MiB of chunks, 4 MiB of events), so a client that stops reading stops the parse. For the
-  archive dialects the same cap also counts every byte *inflated* out of the
-  archive, while it is inflating and without trusting any member header's
+  directions (2 MiB of chunks, 4 MiB of events), so a client that stops
+  reading stops the parse. For the archive dialects the same cap also counts
+  every byte *inflated* out of the archive, while it is inflating and without trusting any member header's
   claimed size, because a decompression bomb is small on the wire by
   construction.
 

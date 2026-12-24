@@ -37,8 +37,9 @@ service XmlParseService {
   // normally arrives while the client is still uploading.
   //
   // Failures end the stream with a gRPC status and no `status` event:
-  // `RESOURCE_EXHAUSTED` when the document exceeds the byte cap or the
-  // server is at its concurrency limit, `INVALID_ARGUMENT` for malformed,
+  // `RESOURCE_EXHAUSTED` when the document exceeds the byte cap, a request
+  // message is over the size limit or the server is at its concurrency
+  // limit, `INVALID_ARGUMENT` for malformed,
   // truncated, or entity-declaring input, `UNIMPLEMENTED` for a ZIP or gzip
   // payload that is not one of the archive formats this service maps,
   // `INTERNAL` for a parser fault. Well-formed XML that no specific dialect

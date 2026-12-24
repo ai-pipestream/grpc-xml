@@ -29,11 +29,15 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use prost::Message as _;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc};
 use tokio::time::Sleep;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::inbound::{
+    INBOUND_QUEUE_BYTES, MAX_CHUNK_BYTES, MESSAGE_ALLOWANCE_BYTES, QueuedChunk, request_error,
+    within_limit,
+};
 use crate::metrics::Metrics;
 use crate::parse::{self, CAP_MARKER, InputStats, ParseConfig, ParseError};
 use crate::proto::v1 as pb;
@@ -54,30 +58,15 @@ pub const CEILING_MAX_DOCUMENT_MIB: u32 = 1024;
 /// Default number of parses admitted at once.
 pub const DEFAULT_MAX_CONCURRENT_PARSES: usize = 64;
 
-/// Largest document chunk one request message may carry: 1 MiB.
-pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
-
-/// What a request message may take on top of its chunk: the field tags and
-/// lengths around it, and the options beside a taxonomy.
-const MESSAGE_ALLOWANCE_BYTES: usize = 64 * 1024;
-
-/// Bound, in bytes, of the chunks waiting between the request stream and the
-/// parser. In bytes and not in messages, so that what one parse can make the
-/// server hold does not depend on the chunk size the client picks.
-const INBOUND_QUEUE_BYTES: usize = 1024 * 1024;
-
-/// What a waiting chunk costs beside its bytes: its allocation and its place
-/// in the queue. Without it a client sending one byte per message would have
-/// a million small allocations queued inside a budget of 1 MiB.
-const CHUNK_OVERHEAD_BYTES: usize = 64;
-
 /// Default bound, in encoded bytes, of the events queued for one client.
 ///
 /// Small events are most of a stream, so a bound in events made a client
 /// that uploads everything before reading stall after a few dozen of them.
 /// A bound in bytes holds the events of a typical document whole while
 /// still capping what one parse can make the server hold for a client that
-/// is not reading: 64 parses at 4 MiB each is 256 MiB at worst.
+/// is not reading: 64 parses at 4 MiB each is 256 MiB of encoded events.
+/// Decoded they take more, and those of a call that ended at its deadline
+/// stay until the client reads them or leaves.
 pub const DEFAULT_EVENT_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default for how long the parser waits on a client that is not draining
@@ -259,6 +248,7 @@ impl XmlParseService for XmlGrpc {
             }
             Err(status) => return Err(request_error(status)),
         };
+        within_limit(&options.taxonomy)?;
         let permit = self.admit()?;
 
         let dialect = pb::XmlDialect::try_from(options.dialect).map_err(|_| {
@@ -483,9 +473,14 @@ fn forward_chunks(
                         if chunk.is_empty() {
                             continue;
                         }
-                        // A parse that has ended drops its queue, which
-                        // gives the bytes back, so this wait ends then too.
-                        let queued = QueuedChunk::admit(chunk, &budget).await;
+                        if let Err(refusal) = within_limit(&chunk) {
+                            let _ = forward_tx.send(Queued::failure(refusal));
+                            break;
+                        }
+                        let queued = tokio::select! {
+                            queued = QueuedChunk::admit(chunk, &budget) => queued,
+                            () = chunk_tx.closed() => None,
+                        };
                         if queued.is_none_or(|queued| chunk_tx.send(queued).is_err()) {
                             discard_upload(&mut requests, input_idle, limit_bytes).await;
                             break;
@@ -535,21 +530,6 @@ async fn discard_upload(
     }
 }
 
-/// The status for a request message that could not be read.
-///
-/// tonic reports a message over the size limit as `OUT_OF_RANGE`; gRPC's own
-/// code for it, and this service's for every other limit, is
-/// `RESOURCE_EXHAUSTED`.
-fn request_error(status: Status) -> Status {
-    if status.code() != tonic::Code::OutOfRange {
-        return status;
-    }
-    Status::resource_exhausted(format!(
-        "a request message is over the limit; send chunks of at most {MAX_CHUNK_BYTES} bytes: {}",
-        status.message()
-    ))
-}
-
 /// The status for a client that sent no request message for `idle`.
 fn idle_status(idle: Duration) -> Status {
     Status::deadline_exceeded(format!(
@@ -587,30 +567,6 @@ fn parse_grpc_timeout(value: &str) -> Option<Duration> {
         "n" => Duration::from_nanos(amount),
         _ => return None,
     })
-}
-
-/// One chunk on the way to the parser, holding its share of the inbound
-/// budget until it is dropped.
-struct QueuedChunk {
-    bytes: Vec<u8>,
-    _share: OwnedSemaphorePermit,
-}
-
-impl QueuedChunk {
-    /// Wait until the queue has room for `bytes`. A chunk that would take
-    /// more than the whole budget waits for the queue to empty and then goes
-    /// alone.
-    async fn admit(bytes: Vec<u8>, budget: &Arc<Semaphore>) -> Option<Self> {
-        let cost = (bytes.len() + CHUNK_OVERHEAD_BYTES).min(INBOUND_QUEUE_BYTES);
-        let share = Arc::clone(budget)
-            .acquire_many_owned(u32::try_from(cost).ok()?)
-            .await
-            .ok()?;
-        Some(Self {
-            bytes,
-            _share: share,
-        })
-    }
 }
 
 /// One item on the way to the client, with the queue bytes it holds.
@@ -660,8 +616,8 @@ impl EventQueue {
     /// by the stall window, which is an exit for one that has stopped reading
     /// without closing the stream. The caller's deadline ends the wait too:
     /// the stall window can be far longer than what is left of it. An event
-    /// larger than the whole queue waits
-    /// for the queue to empty and then goes alone.
+    /// larger than the whole queue waits for the queue to empty and then goes
+    /// alone.
     fn deliver(&self, handle: &tokio::runtime::Handle, event: pb::ParseXmlResponse) -> Delivery {
         let cost = u32::try_from(event.encoded_len().clamp(1, self.capacity)).unwrap_or(u32::MAX);
         let permit = handle.block_on(async {
@@ -913,44 +869,6 @@ mod tests {
         assert_eq!(service.resolve_cap(0), mib(8));
         assert_eq!(service.resolve_cap(16), mib(16));
         assert_eq!(service.resolve_cap(4096), mib(64));
-    }
-
-    #[tokio::test]
-    async fn waiting_chunks_are_bounded_in_bytes_and_count_their_overhead() {
-        let budget = Arc::new(Semaphore::new(INBOUND_QUEUE_BYTES));
-        let admit = |len: usize| QueuedChunk::admit(vec![b'x'; len], &budget);
-        let blocked = |len: usize| {
-            let wait = admit(len);
-            async move {
-                tokio::time::timeout(Duration::from_millis(20), wait)
-                    .await
-                    .is_err()
-            }
-        };
-
-        // Two halves fill the queue; the next chunk waits for one to go.
-        let half = INBOUND_QUEUE_BYTES / 2 - CHUNK_OVERHEAD_BYTES;
-        let first = admit(half).await;
-        let second = admit(half).await;
-        assert!(first.is_some() && second.is_some());
-        assert!(blocked(1).await, "the queue is full");
-        drop(first);
-        assert!(!blocked(half).await, "the bytes came back");
-
-        // The largest chunk waits for an empty queue and then goes alone.
-        assert!(blocked(MAX_CHUNK_BYTES).await);
-        drop(second);
-        let alone = admit(MAX_CHUNK_BYTES).await;
-        assert!(alone.is_some());
-        assert!(blocked(1).await);
-        drop(alone);
-
-        // One-byte chunks do not pile up a million allocations.
-        let mut tiny = Vec::new();
-        while let Ok(chunk) = tokio::time::timeout(Duration::from_millis(20), admit(1)).await {
-            tiny.push(chunk);
-        }
-        assert_eq!(tiny.len(), INBOUND_QUEUE_BYTES / (1 + CHUNK_OVERHEAD_BYTES));
     }
 
     #[test]

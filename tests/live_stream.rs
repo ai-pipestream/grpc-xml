@@ -574,28 +574,32 @@ async fn a_chunk_over_the_limit_is_refused_and_one_at_the_limit_is_not() {
         let events = parse_with_chunk_of(len).await.expect("within the limit");
         assert_eq!(status(&events).counts.as_ref().unwrap().text_items, 4);
     }
-    let refused = parse_with_chunk_of(2 * LIMIT)
-        .await
-        .expect_err("over the limit");
-    assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused}");
-    assert!(
-        refused.message().contains("at most 1048576 bytes"),
-        "{refused}"
-    );
+    // One byte over is refused by the service, twice the limit by the
+    // transport, with the same status.
+    for len in [LIMIT + 1, 2 * LIMIT] {
+        let refused = parse_with_chunk_of(len).await.expect_err("over the limit");
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused}");
+        assert!(
+            refused.message().contains("at most 1048576 bytes"),
+            "{refused}"
+        );
+    }
 
     // The options are a request message too, and are read before the parse
     // starts, on a path of their own.
-    let refused = common::parse(
-        &client().await,
-        common::JATS,
-        pb::ParseOptions {
-            taxonomy: vec![0; 2 * LIMIT],
-            ..options()
-        },
-    )
-    .await
-    .expect_err("options over the limit");
-    assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused}");
+    for len in [LIMIT + 1, 2 * LIMIT] {
+        let refused = common::parse(
+            &client().await,
+            common::JATS,
+            pb::ParseOptions {
+                taxonomy: vec![0; len],
+                ..options()
+            },
+        )
+        .await
+        .expect_err("options over the limit");
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused}");
+    }
 }
 
 /// What the server takes from a client that does not read its events depends
@@ -620,8 +624,9 @@ async fn a_parse_that_waits_takes_a_bounded_part_of_the_upload() {
         sent.expect("the call is open");
         taken += 1;
     }
-    // The client's own channel holds four, the transport about two, and the
-    // parse has read one or two before its events filled the queue.
+    // The client's own channel holds four, the transport and the queue about
+    // two each, and the parse has read one or two before its events filled
+    // theirs.
     assert!(taken <= 12, "{taken} chunks of 1 MiB went out");
 }
 
@@ -638,7 +643,7 @@ async fn the_callers_deadline_ends_a_parse_waiting_for_a_client_that_does_not_re
     // wait for the client is left to notice the deadline.
     let requests = common::frames(&big_jats(12_000), options(), 256 * 1024);
     let mut request = tonic::Request::new(tokio_stream::iter(requests));
-    request.set_timeout(Duration::from_secs(1));
+    request.set_timeout(Duration::from_secs(3));
     let started = Instant::now();
     let mut events = client
         .clone()
@@ -655,7 +660,7 @@ async fn the_callers_deadline_ends_a_parse_waiting_for_a_client_that_does_not_re
             Ok(_) => break,
             Err(status) if status.code() == tonic::Code::ResourceExhausted => {
                 assert!(
-                    started.elapsed() < Duration::from_secs(10),
+                    started.elapsed() < Duration::from_secs(20),
                     "the parse outlives its deadline"
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -664,7 +669,7 @@ async fn the_callers_deadline_ends_a_parse_waiting_for_a_client_that_does_not_re
         }
     }
     assert!(
-        started.elapsed() >= Duration::from_millis(900),
+        started.elapsed() >= Duration::from_millis(2900),
         "the parse was still waiting when the deadline passed"
     );
 
