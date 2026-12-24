@@ -31,7 +31,14 @@ impl<R: BufRead> Driver<'_, R> {
     /// document was mapped with, for the process counters.
     pub(super) fn run(&mut self) -> Result<Dialect, ParseError> {
         self.read_prolog()?;
-        self.content_loop()?;
+        let read = self.content_loop();
+        if read.is_err() {
+            // A document that breaks off in its head still delivers what came
+            // before that. The error is the one to report, not a client that
+            // has gone meanwhile.
+            let _ = self.end_doclang_head();
+        }
+        read?;
         self.read_epilog()?;
         self.emit_status()?;
         Ok(self.dialect)
@@ -362,7 +369,12 @@ impl<R: BufRead> Driver<'_, R> {
             Action::PageBreak => {
                 self.next_doclang_page()?;
                 self.count_child(local, qname);
-                self.consume_subtree()?;
+                if self.consume_subtree()? {
+                    self.warn(
+                        pb::WarningCode::UnmappedElement,
+                        &format!("what a <{qname}> held was skipped: it is an empty element"),
+                    );
+                }
             }
             Action::Caption => {
                 self.push_frame(local, qname);
@@ -1003,25 +1015,30 @@ impl<R: BufRead> Driver<'_, R> {
             pb::WarningCode::UnmappedElement,
             &format!("<{qname}> has no mapping and its subtree was skipped"),
         );
-        self.consume_subtree()
+        self.consume_subtree().map(|_| ())
     }
 
     /// Consume the current element's subtree, from just after its start tag
-    /// through its matching end tag.
-    pub(super) fn consume_subtree(&mut self) -> Result<(), ParseError> {
+    /// through its matching end tag. True when there was an element or text
+    /// in it.
+    pub(super) fn consume_subtree(&mut self) -> Result<bool, ParseError> {
         let mut depth = 1usize;
+        let mut held = false;
         loop {
             match self.next_step()? {
                 Step::Start { .. } => {
                     depth += 1;
+                    held = true;
                     self.counts.elements_visited += 1;
                 }
                 Step::End => {
                     depth -= 1;
                     if depth == 0 {
-                        return Ok(());
+                        return Ok(held);
                     }
                 }
+                Step::Text(text) | Step::CData(text) => held |= !text.trim().is_empty(),
+                Step::GeneralRef { .. } => held = true,
                 Step::Eof => {
                     return Err(ParseError::Truncated(
                         "input ended inside a skipped element".to_owned(),

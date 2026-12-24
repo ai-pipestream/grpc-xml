@@ -331,20 +331,54 @@ async fn eight_locations_make_the_box_around_them_wherever_they_lie() {
 #[tokio::test]
 async fn blanks_before_many_locations_are_read_once() {
     let client = client().await;
-    let xml = doclang(&format!(
-        "<text>{}{}a</text>",
-        " ".repeat(500_000),
-        "<location value=\"1\"/>".repeat(50_000)
-    ));
-    let start = std::time::Instant::now();
-    let events = parse_ok(&client, &xml, options()).await;
-    // Once over is well under a second, once per location about 20 s.
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(8),
-        "{:?}",
-        start.elapsed()
-    );
-    assert_eq!(placed(&events), [("a", Some(1), None)]);
+    let blanks = " ".repeat(500_000);
+    let locations = "<location value=\"1\"/>".repeat(50_000);
+    for (xml, text) in [
+        (format!("<text>{blanks}{locations}b</text>"), "b"),
+        (format!("<text>a{blanks}{locations}b</text>"), "a b"),
+        (
+            format!("<text>a{blanks}<bold>{locations}</bold>b</text>"),
+            "a b",
+        ),
+    ] {
+        let start = std::time::Instant::now();
+        let events = parse_ok(&client, &doclang(&xml), options()).await;
+        // Once over is well under a second, once per location about 20 s.
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(8),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(text_items(&events)[0].text, text);
+        assert_eq!(text_items(&events)[0].bbox, None);
+    }
+}
+
+#[tokio::test]
+async fn a_page_break_that_holds_something_says_it_was_skipped() {
+    let client = client().await;
+    for (inside, skipped) in [
+        ("", false),
+        (" <!-- c --> ", false),
+        ("words", true),
+        ("<text>words</text>", true),
+        ("&#65;", true),
+    ] {
+        let xml = doclang(&format!(
+            "<text>a</text><page_break>{inside}</page_break><text>b</text>"
+        ));
+        let events = parse_ok(&client, &xml, options()).await;
+        assert_eq!(
+            placed(&events),
+            [("a", None, None), ("b", Some(2), None)],
+            "{inside}"
+        );
+        assert_eq!(
+            warned(&events, pb::WarningCode::UnmappedElement),
+            skipped,
+            "{inside}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -370,7 +404,7 @@ async fn a_picture_keeps_its_box_with_and_without_an_image() {
         (
             format!(
                 "<picture uri=\"a.png\"><label value=\"logo\"/><thread thread_id=\"1\"/>\
-                 <href uri=\"x\"/><layer value=\"furniture\"/>{head}</picture>"
+                 <xref thread_id=\"1\"/><href uri=\"x\"/><layer value=\"furniture\"/>{head}</picture>"
             ),
             vec![("a.png", Some(1), boxed)],
         ),
@@ -406,6 +440,14 @@ async fn a_picture_keeps_its_box_with_and_without_an_image() {
             ),
             vec![("a.png", Some(1), boxed)],
         ),
+        // Its head ends with the first other child.
+        (
+            format!(
+                "<picture>{head}<caption>Fig. 1</caption>{}</picture>",
+                at([9, 9, 9, 9])
+            ),
+            vec![("Fig. 1", Some(1), None), ("", Some(1), boxed)],
+        ),
         // The caption has a box of its own, and comes before its picture's
         // reference as it does in the source.
         (
@@ -437,7 +479,7 @@ async fn a_picture_keeps_its_box_with_and_without_an_image() {
         assert_eq!(prov_corners(&picture.prov[0]), boxed, "{body}");
         assert_eq!(
             picture.image.is_some(),
-            !expected[0].0.is_empty(),
+            body.contains("png") && !expected[0].0.is_empty(),
             "a picture that names no image claims none: {body}"
         );
     }
@@ -606,10 +648,62 @@ async fn only_the_first_grid_in_the_head_counts() {
         ),
         format!("<text>a</text>{other}<page_break/>"),
         format!("<head></head><group>{other}</group><page_break/>"),
+        format!("<head/><head>{other}</head><page_break/>"),
+        format!("<group><head>{other}</head></group><page_break/>"),
+        format!("<group><head/>{other}</group><page_break/>"),
+        format!("<head><page_break/>{other}</head>"),
     ] {
         let events = parse_ok(&client, &doclang(&xml), options()).await;
         assert_eq!(pages(&events), [grid(1), grid(2)], "{xml}");
         assert!(warned(&events, pb::WarningCode::MalformedValue), "{xml}");
         assert!(!warned(&events, pb::WarningCode::UnmappedElement), "{xml}");
     }
+}
+
+/// Its box was counted against a grid that was not the document's.
+#[tokio::test]
+async fn a_box_converted_before_the_grid_is_known_is_dropped() {
+    let client = client().await;
+    let own = "<location value=\"5\" resolution=\"10\"/>".repeat(4);
+    let grid = "<default_resolution width=\"100\" height=\"100\"/>";
+    let xml = doclang(&format!("<head><title>{own}t</title>{grid}</head>"));
+    let events = parse_ok(&client, &xml, options()).await;
+    assert_eq!(placed(&events), [("t", Some(1), None)]);
+    assert!(warned(&events, pb::WarningCode::MalformedValue));
+
+    let xml = doclang(&format!("<head>{grid}<title>{own}t</title></head>"));
+    let events = parse_ok(&client, &xml, options()).await;
+    assert_eq!(
+        placed(&events),
+        [("t", Some(1), Some((50.0, 50.0, 50.0, 50.0)))]
+    );
+    assert!(!warned(&events, pb::WarningCode::MalformedValue));
+}
+
+#[tokio::test]
+async fn a_document_that_breaks_off_in_its_head_delivers_what_came_before() {
+    let client = client().await;
+    let parse = common::LiveParse::start(&client, options()).await;
+    parse
+        .send(&format!(
+            "<doclang version=\"0.7\"><head><title>{}t</title>",
+            at([1, 2, 3, 4])
+        ))
+        .await;
+    let common::LiveParse {
+        requests,
+        mut events,
+    } = parse;
+    drop(requests);
+    let mut seen = Vec::new();
+    let error = loop {
+        match events.message().await {
+            Ok(Some(event)) => seen.push(event),
+            Ok(None) => panic!("a document that breaks off is an error"),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(pages(&seen), [grid(1)]);
+    assert_eq!(placed(&seen), [("t", Some(1), Some((1.0, 2.0, 3.0, 4.0)))]);
 }

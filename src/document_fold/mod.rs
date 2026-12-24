@@ -27,10 +27,10 @@
 //!   the whole nesting model, and it is why this fold builds no section
 //!   `GroupItem`s: filler groups exist to patch skipped heading levels, and
 //!   our levels come straight from the parser.
-//! - **Provenance honesty.** An item carries `prov` when the source states
-//!   coordinates, which among these dialects means the hOCR pages of a
-//!   Google Books export and nothing else. The single-document dialects have
-//!   no pages and no boxes, so their items carry none. Source locators — the
+//! - **Provenance honesty.** An item carries a page and a box when the source
+//!   states them, which the hOCR pages of a Google Books export and the
+//!   `location` elements of `DocLang` do. The other dialects have neither,
+//!   and their items claim neither. Source locators — the
 //!   positional path, the element id, the source's own role vocabulary, the
 //!   ordinal — ride on each item's typed `XmlSource`, beside its collector
 //!   stamp, where they are data rather than a fabricated coordinate. No item
@@ -877,9 +877,8 @@ impl DocumentFold {
                 parent: Some(reference(&parent)),
                 content_layer: layer as i32,
                 label: doc_label(label) as i32,
-                // Provenance only where the source has coordinates. The
-                // single-document dialects have no pages and no boxes, and
-                // an invented one would outlive the honesty of this comment.
+                // A page and a box only where the source has them: an
+                // invented one would outlive the honesty of this comment.
                 prov: provenance(item),
                 orig: item.text.clone(),
                 text: item.text.clone(),

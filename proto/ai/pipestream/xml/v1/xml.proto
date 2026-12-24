@@ -513,8 +513,9 @@ message WordBox {
 // Page announces one page of an archive dialect, before the items on it.
 //
 // The archive dialects have pages, and so does a DocLang document with a
-// `page_break` or a `location`. It carries no stream index, because the index
-// series counts content items and a page is a container.
+// `page_break` or an item other than a table with a `location`. It carries no
+// stream index, because the index series counts content items and a page is a
+// container.
 message Page {
   // Page number, 1-based. For a Google Books export this is the manifest
   // `ORDER` attribute, which is why it is the source's number rather than a

@@ -38,6 +38,8 @@ pub(super) struct Geometry {
     grid: (f64, f64),
     /// True while the document's head is open and may still state the grid.
     in_head: bool,
+    /// True once a head began. A second one is not the document's.
+    head_seen: bool,
     /// True once a `location` in the head was counted on a resolution of its
     /// own, against the grid known so far.
     converted_in_head: bool,
@@ -58,6 +60,7 @@ impl Geometry {
             announced: false,
             grid: (DEFAULT_GRID, DEFAULT_GRID),
             in_head: false,
+            head_seen: false,
             converted_in_head: false,
             held: Vec::new(),
             pictures: Vec::new(),
@@ -78,9 +81,12 @@ pub(super) struct Corners {
     count: usize,
     /// True when one of them was not a number.
     unreadable: bool,
-    /// How many bytes of the item's text are known to be blank, so that each
-    /// is looked at once however many locations follow it.
-    blank: usize,
+    /// How many bytes of the item's text were looked at for something other
+    /// than blanks, so that each is looked at once however many locations
+    /// there are.
+    looked_at: usize,
+    /// True once the item's text has begun.
+    text_begun: bool,
 }
 
 /// An open `picture` element.
@@ -91,6 +97,8 @@ struct Picture {
     /// The item for the reference on the element itself, held until its box
     /// is read.
     held: Option<pb::TextItem>,
+    /// True once something else than its head came.
+    head_over: bool,
     /// True once an item for this picture was made.
     named: bool,
     namespace: String,
@@ -112,16 +120,18 @@ impl<R: BufRead> Driver<'_, R> {
                 // Only the head of an item states its box: a child of the
                 // item, before any of its text.
                 let corners = if let Some(capture) = self.capture.as_mut() {
-                    let blank = capture.text[capture.corners.blank..].trim().is_empty();
-                    if blank {
-                        capture.corners.blank = capture.text.len();
+                    let corners = &mut capture.corners;
+                    if !corners.text_begun {
+                        let new = &capture.text[corners.looked_at..];
+                        corners.text_begun = !new.chars().all(char::is_whitespace);
+                        corners.looked_at = capture.text.len();
                     }
-                    (capture.depth == depth && blank).then_some(&mut capture.corners)
+                    (capture.depth == depth && !corners.text_begun).then_some(corners)
                 } else {
                     self.geometry
                         .pictures
                         .last_mut()
-                        .filter(|picture| picture.depth == depth)
+                        .filter(|picture| picture.depth == depth && !picture.head_over)
                         .map(|picture| &mut picture.corners)
                 };
                 let Some(corners) = corners else {
@@ -136,7 +146,9 @@ impl<R: BufRead> Driver<'_, R> {
                 Ok(())
             }
             "head" if depth == 1 => {
-                self.geometry.in_head = !self.geometry.announced;
+                let geometry = &mut self.geometry;
+                geometry.in_head = !geometry.announced && !geometry.head_seen;
+                geometry.head_seen = true;
                 Ok(())
             }
             "default_resolution" if self.capture.is_none() => {
@@ -153,8 +165,13 @@ impl<R: BufRead> Driver<'_, R> {
                     self.warn(
                         pb::WarningCode::MalformedValue,
                         "a location with a resolution of its own came before default_resolution, \
-                         so its box is wrong",
+                         so no item before that has a box",
                     );
+                    for event in &mut self.geometry.held {
+                        if let pb::parse_xml_response::Event::TextItem(item) = event {
+                            item.bbox = None;
+                        }
+                    }
                 }
                 self.geometry.grid = (
                     self.grid_axis(attrs, "width"),
@@ -165,7 +182,14 @@ impl<R: BufRead> Driver<'_, R> {
             // What a picture may state before its locations.
             "label" | "thread" | "xref" | "href" | "layer" => Ok(()),
             // Any other child ends the picture's head.
-            _ => self.send_held_picture(),
+            _ => {
+                if let Some(picture) = self.geometry.pictures.last_mut()
+                    && picture.depth == depth
+                {
+                    picture.head_over = true;
+                }
+                self.send_held_picture()
+            }
         }
     }
 
@@ -185,7 +209,7 @@ impl<R: BufRead> Driver<'_, R> {
     }
 
     /// The grid is known now: let out what waited for it.
-    fn end_doclang_head(&mut self) -> Result<(), ParseError> {
+    pub(super) fn end_doclang_head(&mut self) -> Result<(), ParseError> {
         self.geometry.in_head = false;
         if self.geometry.held.is_empty() {
             return Ok(());
@@ -222,6 +246,7 @@ impl<R: BufRead> Driver<'_, R> {
             self.geometry.pictures.push(Picture {
                 depth: self.stack.len(),
                 corners: Corners::default(),
+                head_over: false,
                 named: item.is_some(),
                 held: item,
                 namespace: namespace.to_owned(),
@@ -277,6 +302,8 @@ impl<R: BufRead> Driver<'_, R> {
         let Some(bbox) = self.finish_box(&picture.corners) else {
             return Ok(());
         };
+        // A caption inside comes before its picture here too.
+        self.flush_pending_caption()?;
         let mut item = self.text_item(
             pb::XmlItemLabel::Picture,
             "picture",
