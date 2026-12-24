@@ -14,8 +14,10 @@ use std::time::Duration;
 
 use crate::sniff::Dialect;
 
-/// Every counter the server keeps. All are monotonic and all are read
-/// without synchronization, so a printed line can be a few events stale.
+/// Every counter the server keeps. All are monotonic but
+/// `event_bytes_waiting` and `event_bytes_finished`, which also go down, and
+/// all are read without synchronization, so a printed line can be a few
+/// events stale.
 #[derive(Debug, Default)]
 pub struct Metrics {
     /// Parses admitted.
@@ -30,8 +32,19 @@ pub struct Metrics {
     pub parses_capped: AtomicU64,
     /// Document bytes read from request streams.
     pub bytes_in: AtomicU64,
-    /// Events written to response streams, `ParseStatus` included.
+    /// Events that successful parses sent, `ParseStatus` included, also when
+    /// the client did not take them.
     pub events_out: AtomicU64,
+    /// Calls whose parse had ended and whose waiting events were freed,
+    /// because the client did not take them. They count as `parses_ok` or
+    /// `parses_failed` too, by how the parse went.
+    pub parses_unread: AtomicU64,
+    /// Encoded bytes of the events that wait for their clients right now. One
+    /// that the transport has taken no longer counts.
+    pub event_bytes_waiting: AtomicU64,
+    /// Those of them that belong to calls whose parse has ended. Once these
+    /// are too many, the events of idle clients are freed.
+    pub event_bytes_finished: AtomicU64,
     /// Successful parses per dialect, indexed by [`Dialect`] declaration
     /// order.
     pub by_dialect: [AtomicU64; 7],
@@ -68,7 +81,8 @@ impl Metrics {
         let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         format!(
             "grpc-xml metrics started={} ok={} failed={} refused={} capped={} bytes_in={} \
-             events_out={} jats={} uspto={} xbrl={} doclang={} dclx={} mets_gbs={} \
+             events_out={} unread={} event_bytes_waiting={} event_bytes_finished={} \
+             jats={} uspto={} xbrl={} doclang={} dclx={} mets_gbs={} \
              generic={}",
             get(&self.parses_started),
             get(&self.parses_ok),
@@ -77,6 +91,9 @@ impl Metrics {
             get(&self.parses_capped),
             get(&self.bytes_in),
             get(&self.events_out),
+            get(&self.parses_unread),
+            get(&self.event_bytes_waiting),
+            get(&self.event_bytes_finished),
             get(&self.by_dialect[0]),
             get(&self.by_dialect[1]),
             get(&self.by_dialect[2]),
@@ -117,11 +134,17 @@ mod tests {
         let metrics = Metrics::new();
         metrics.parses_started.fetch_add(3, Ordering::Relaxed);
         metrics.record_success(Dialect::Xbrl, 1024, 7);
+        metrics.parses_unread.fetch_add(2, Ordering::Relaxed);
+        metrics.event_bytes_waiting.fetch_add(5, Ordering::Relaxed);
+        metrics.event_bytes_finished.fetch_add(4, Ordering::Relaxed);
         let line = metrics.line();
         assert!(line.contains("started=3"), "{line}");
         assert!(line.contains("ok=1"), "{line}");
         assert!(line.contains("bytes_in=1024"), "{line}");
         assert!(line.contains("events_out=7"), "{line}");
+        assert!(line.contains("unread=2"), "{line}");
+        assert!(line.contains("event_bytes_waiting=5"), "{line}");
+        assert!(line.contains("event_bytes_finished=4"), "{line}");
         assert!(line.contains("xbrl=1"), "{line}");
         assert!(line.contains("jats=0"), "{line}");
     }

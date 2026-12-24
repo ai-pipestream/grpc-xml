@@ -680,6 +680,166 @@ async fn the_callers_deadline_ends_a_parse_waiting_for_a_client_that_does_not_re
     assert!(seen.iter().all(|event| kind(event) != "status"));
 }
 
+/// A call past its deadline holds no slot, so nothing would limit how many of
+/// them keep their events: they go with the deadline.
+#[tokio::test]
+async fn calls_past_their_deadline_keep_no_events() {
+    const SLOTS: usize = 2;
+    const CALLS: usize = 6;
+
+    // The first document's events fit the queue, so its parse ends before
+    // the deadline and only the events are left. The second's do not. Both are
+    // more than the transport takes for a client that does not read.
+    // The parses that have to end get more time for it.
+    for (paragraphs, finishes, seconds) in [(12_000, true, 10), (60_000, false, 3)] {
+        let service = grpc_xml::service::XmlGrpc::new().with_max_concurrent_parses(SLOTS);
+        let metrics = service.metrics();
+        let waiting = || {
+            metrics
+                .event_bytes_waiting
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let client = common::client_with(service).await;
+        let document = big_jats(paragraphs);
+        let mut unread = Vec::new();
+        let mut held = 0;
+        let started = Instant::now();
+        while unread.len() < CALLS {
+            assert!(started.elapsed() < Duration::from_secs(40), "calls end");
+            let requests = common::frames(&document, options(), 256 * 1024);
+            let mut request = tonic::Request::new(tokio_stream::iter(requests));
+            request.set_timeout(Duration::from_secs(seconds));
+            match client.clone().parse_xml(request).await {
+                Ok(response) => unread.push(response.into_inner()),
+                Err(status) if status.code() == tonic::Code::ResourceExhausted => {
+                    held = held.max(waiting());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(status) => panic!("{status}"),
+            }
+        }
+        while waiting() > 0 {
+            held = held.max(waiting());
+            assert!(
+                started.elapsed() < Duration::from_secs(40),
+                "{} bytes of events wait for clients whose deadline has passed",
+                waiting()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(held > 0, "events waited");
+        let ok = metrics.parses_ok.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(ok, if finishes { CALLS as u64 } else { 0 });
+        // The clients still have their streams, and each says why it ended.
+        for mut events in unread {
+            let (seen, ended) = drain(&mut events).await;
+            let ended = ended.expect_err("the stream says why it ended");
+            assert_eq!(ended.code(), tonic::Code::DeadlineExceeded, "{ended}");
+            assert!(seen.iter().all(|event| kind(event) != "status"));
+        }
+    }
+}
+
+/// Reading late is not the same as not reading. Finished calls wait for their
+/// clients without a slot and past the stall window, and lose nothing.
+#[tokio::test]
+async fn finished_calls_wait_for_their_clients_without_a_slot() {
+    const PARAGRAPHS: usize = 12_000;
+    let stall = Duration::from_millis(500);
+    let service = grpc_xml::service::XmlGrpc::new()
+        .with_max_concurrent_parses(1)
+        // Room for everything the calls leave, whatever the transport takes.
+        .with_event_queue_bytes(16 * 1024 * 1024)
+        .with_consumer_stall(stall);
+    let metrics = service.metrics();
+    let client = common::client_with(service).await;
+    let document = big_jats(PARAGRAPHS);
+    let started = Instant::now();
+    let mut unread = Vec::new();
+    while unread.len() < 3 {
+        assert!(started.elapsed() < Duration::from_secs(60), "slots free up");
+        let requests = common::frames(&document, options(), 256 * 1024);
+        match client.clone().parse_xml(tokio_stream::iter(requests)).await {
+            Ok(response) => unread.push(response.into_inner()),
+            Err(status) if status.code() == tonic::Code::ResourceExhausted => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(status) => panic!("{status}"),
+        }
+    }
+    tokio::time::sleep(4 * stall).await;
+    let waiting = metrics
+        .event_bytes_waiting
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(waiting > 0, "the calls have events left");
+    for mut events in unread {
+        let (seen, ended) = drain(&mut events).await;
+        ended.expect("the parse succeeded");
+        assert_eq!(kind(seen.last().expect("events")), "status");
+        assert_eq!(text_items(&seen).len(), PARAGRAPHS + 3);
+    }
+}
+
+/// Without a deadline, what finished calls leave waiting is bounded for the
+/// whole server.
+#[tokio::test]
+async fn unread_calls_cannot_pile_up_events() {
+    const SLOTS: usize = 2;
+    const QUEUE: usize = 1024 * 1024;
+    const CALLS: usize = 20;
+    let service = grpc_xml::service::XmlGrpc::new()
+        .with_max_concurrent_parses(SLOTS)
+        .with_event_queue_bytes(QUEUE)
+        .with_consumer_stall(Duration::from_secs(1));
+    let metrics = service.metrics();
+    let client = common::client_with(service).await;
+    // The events of each call fit the queue, so every parse ends, and those of
+    // all are far more than the transport and the room take together.
+    let document = big_jats(3_000);
+    let started = Instant::now();
+    let mut unread = Vec::new();
+    while unread.len() < CALLS {
+        assert!(started.elapsed() < Duration::from_secs(60), "slots free up");
+        let requests = common::frames(&document, options(), 256 * 1024);
+        match client.clone().parse_xml(tokio_stream::iter(requests)).await {
+            Ok(response) => unread.push(response.into_inner()),
+            Err(status) if status.code() == tonic::Code::ResourceExhausted => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(status) => panic!("{status}"),
+        }
+    }
+    let load =
+        |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
+    while load(&metrics.parses_ok) < CALLS as u64
+        || load(&metrics.event_bytes_finished) > (SLOTS * QUEUE) as u64
+        || load(&metrics.parses_unread) == 0
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{} parses ended, {} bytes wait, {} calls lost theirs",
+            load(&metrics.parses_ok),
+            load(&metrics.event_bytes_finished),
+            load(&metrics.parses_unread)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut lost = 0;
+    for mut events in unread {
+        let (seen, ended) = drain(&mut events).await;
+        match ended {
+            Ok(()) => assert_eq!(kind(seen.last().expect("events")), "status"),
+            Err(status) => {
+                assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
+                assert!(status.message().contains("needed the room"), "{status}");
+                lost += 1;
+            }
+        }
+    }
+    assert_eq!(lost, load(&metrics.parses_unread));
+    assert!(lost < CALLS as u64, "the others kept theirs");
+}
+
 #[tokio::test]
 async fn service_info_reports_both_queue_bounds() {
     let service = grpc_xml::service::XmlGrpc::new().with_event_queue_bytes(16 * 1024);

@@ -133,7 +133,7 @@ event:
 | Over the byte cap, a request message over 1 MiB, or past the concurrency limit | `RESOURCE_EXHAUSTED` |
 | Malformed, truncated, entity-declaring, ambiguous, nested deeper than 1024 elements, or with anything but whitespace, comments and processing instructions after the root element (a concatenation of documents included) | `INVALID_ARGUMENT` |
 | A ZIP or gzip payload that is not a DCLX or METS-GBS archive | `UNIMPLEMENTED` |
-| The `grpc-timeout` deadline passed, no request message for 30 s, or nothing read for 30 s while 4 MiB of events waited | `DEADLINE_EXCEEDED` |
+| The `grpc-timeout` deadline passed, no request message for 30 s, or nothing read for 30 s while 4 MiB of events waited, or too many for the server (below) | `DEADLINE_EXCEEDED` |
 | A parser fault | `INTERNAL` |
 
 A stream never ends `OK` without its `status` event. A parse slot is taken
@@ -144,6 +144,25 @@ bytes rather than a handful of events, so a client that uploads the whole
 document before it reads anything still completes when the events fit; once
 a parse has ended, the rest of the upload is read and discarded so such a
 client always reaches the status.
+
+The events of a parse that has ended wait for the client without a slot. When
+the call's deadline passes they are freed, and the stream ends with
+`DEADLINE_EXCEEDED`, or with the status of the parse if it had failed. Until
+then, or without a deadline for as long as the client stays connected, they
+wait, however slowly it reads, while there is room: once the finished calls
+together leave more bytes waiting than the parse slots times 4 MiB, clients
+that have taken nothing for 30 s since their parse ended lose theirs, with the
+same status. Nothing is freed for room in those first 30 s, and the bytes are
+encoded ones: many small events take about 25 times as much memory. The server
+sees a client read only when that makes room for more, which for many gRPC
+libraries is half a window at a time, so set a deadline on calls you may
+abandon, and read faster than that on a busy server.
+
+The metrics line shows the encoded bytes that wait as `event_bytes_waiting`,
+those of finished calls among them as `event_bytes_finished`, and the finished
+calls that lost their events as `unread`. An event that the transport has taken
+is out of reach: it takes one whole, however large, for a client that has any
+room.
 
 ## Live stream is the product
 
@@ -257,9 +276,9 @@ assert the policy from outside instead of trusting this section.
 | `GRPC_XML_WINDOW_BYTES` | 16 MiB | HTTP/2 initial stream and connection window |
 
 Metrics are a line on stdout on that interval: parses started, ok, failed,
-refused, capped, bytes in, events out, and a per-dialect count. The counters
-live in [`src/metrics.rs`](src/metrics.rs) if a Prometheus endpoint is ever
-wanted.
+refused, capped, bytes in, events out, calls whose events nobody took, bytes of
+events that wait, and a per-dialect count. The counters live in
+[`src/metrics.rs`](src/metrics.rs) if a Prometheus endpoint is ever wanted.
 
 ## Dialect coverage
 
@@ -371,6 +390,8 @@ src/dialect.rs                    per-family mapping rules, one pure function ea
 src/parse.rs                      the streaming driver: XML events to protobuf events
 src/document_fold.rs              the opt-in fold from those events to one Document
 src/service.rs                    tonic wiring, byte cap, admission control
+src/inbound.rs                    the uploaded bytes: chunks from the client to the parser
+src/outbound.rs                   the events of one parse, from the parser to the client
 src/metrics.rs                    counters and the interval line
 tests/dialects.rs                 golden mappings for the four XML families
 tests/generic.rs                  the generic fallback: sniff, mapping, streaming
