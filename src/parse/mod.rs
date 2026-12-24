@@ -801,6 +801,11 @@ fn convert_error(error: &quick_xml::Error, input: &InputStats) -> ParseError {
     }
 }
 
+/// Whether a reference stands for a blank. An unresolved one does not.
+fn is_blank(resolved: Option<&str>) -> bool {
+    resolved.is_some_and(|text| text.trim().is_empty())
+}
+
 /// Resolve a reference that is safe to resolve.
 ///
 /// Character references are arithmetic and the five predefined entities are

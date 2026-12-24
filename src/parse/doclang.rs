@@ -40,9 +40,9 @@ pub(super) struct Geometry {
     in_head: bool,
     /// True once a head began. A second one is not the document's.
     head_seen: bool,
-    /// True once a `location` in the head was counted on a resolution of its
-    /// own, against the grid known so far.
-    converted_in_head: bool,
+    /// True once a `location` was counted on a resolution of its own while
+    /// the document could still state another grid than the one known so far.
+    converted: bool,
     /// Events of the head that wait for the grid, because the page they are
     /// on goes out before them.
     held: Vec<pb::parse_xml_response::Event>,
@@ -61,7 +61,7 @@ impl Geometry {
             grid: (DEFAULT_GRID, DEFAULT_GRID),
             in_head: false,
             head_seen: false,
-            converted_in_head: false,
+            converted: false,
             held: Vec::new(),
             pictures: Vec::new(),
         }
@@ -138,8 +138,8 @@ impl<R: BufRead> Driver<'_, R> {
                     return Ok(());
                 };
                 read_corner(corners, attrs, self.geometry.grid);
-                self.geometry.converted_in_head |=
-                    self.geometry.in_head && attrs.get("resolution").is_some();
+                self.geometry.converted |=
+                    !self.geometry.announced && attrs.get("resolution").is_some();
                 if self.geometry.page.is_none() {
                     self.geometry.page = Some(1);
                 }
@@ -161,7 +161,7 @@ impl<R: BufRead> Driver<'_, R> {
                     );
                     return Ok(());
                 }
-                if self.geometry.converted_in_head {
+                if self.geometry.converted {
                     self.warn(
                         pb::WarningCode::MalformedValue,
                         "a location with a resolution of its own came before default_resolution, \
@@ -185,7 +185,7 @@ impl<R: BufRead> Driver<'_, R> {
             // What a picture may state before its locations.
             "label" | "thread" | "xref" | "href" | "layer" => Ok(()),
             // Any other child ends the picture's head.
-            _ if self.end_picture_head() => self.send_held_picture(),
+            _ if self.end_picture_head() => self.send_held_pictures(),
             _ => Ok(()),
         }
     }
@@ -199,6 +199,14 @@ impl<R: BufRead> Driver<'_, R> {
             .filter(|picture| picture.depth == depth)
             .map(|picture| picture.head_over = true)
             .is_some()
+    }
+
+    /// Stray character data, or what a reference stands for. Blanks do not
+    /// end a picture's head, however they are written.
+    pub(super) fn end_picture_head_at(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.end_picture_head();
+        }
     }
 
     /// The steps along one axis of the document's grid. Each axis has its own
@@ -231,15 +239,21 @@ impl<R: BufRead> Driver<'_, R> {
     pub(super) fn deliver_held_back(&mut self) {
         let _ = self
             .end_doclang_head()
-            .and_then(|()| self.send_held_picture());
+            .and_then(|()| self.send_held_pictures());
     }
 
-    /// Hold back an event of the head that goes out after a page, whose size
-    /// the head may still state. Returns the event when it need not wait.
+    /// What has to happen before an event goes out. Items of open pictures
+    /// that wait for their boxes were numbered before it, so they go first,
+    /// with the box read so far. An event of the head that goes out after a
+    /// page, whose size the head may still state, is held back. Returns the
+    /// event when it need not wait.
     pub(super) fn hold_for_grid(
         &mut self,
         event: pb::parse_xml_response::Event,
     ) -> Result<Option<pb::parse_xml_response::Event>, ParseError> {
+        if !matches!(event, pb::parse_xml_response::Event::Page(_)) {
+            self.send_held_pictures()?;
+        }
         let geometry = &mut self.geometry;
         if !geometry.in_head || geometry.announced || geometry.page.is_none() {
             return Ok(Some(event));
@@ -300,16 +314,23 @@ impl<R: BufRead> Driver<'_, R> {
         self.send_picture(item)
     }
 
-    fn send_held_picture(&mut self) -> Result<(), ParseError> {
-        let Some(picture) = self.geometry.pictures.last_mut() else {
-            return Ok(());
-        };
-        let Some(mut item) = picture.held.take() else {
-            return Ok(());
-        };
-        let corners = std::mem::take(&mut picture.corners);
-        item.bbox = self.finish_box(&corners);
-        self.send_picture(item)
+    /// Send the items open pictures wait with, the outermost first. Their
+    /// heads are over with that.
+    fn send_held_pictures(&mut self) -> Result<(), ParseError> {
+        let mut ready = Vec::new();
+        for picture in &mut self.geometry.pictures {
+            if let Some(item) = picture.held.take() {
+                picture.head_over = true;
+                ready.push((item, std::mem::take(&mut picture.corners)));
+            }
+        }
+        // All of them are taken before the first is sent, because sending
+        // comes back here.
+        for (mut item, corners) in ready {
+            item.bbox = self.finish_box(&corners);
+            self.send_picture(item)?;
+        }
+        Ok(())
     }
 
     /// The end tag of the element at `depth`. A picture that names no image
@@ -326,7 +347,7 @@ impl<R: BufRead> Driver<'_, R> {
         {
             return Ok(());
         }
-        self.send_held_picture()?;
+        self.send_held_pictures()?;
         let Some(picture) = self.geometry.pictures.pop() else {
             return Ok(());
         };
@@ -386,6 +407,7 @@ impl<R: BufRead> Driver<'_, R> {
     /// `<page_break/>`: what follows is on the next page.
     pub(super) fn next_doclang_page(&mut self) -> Result<(), ParseError> {
         self.geometry.page.get_or_insert(1);
+        self.send_held_pictures()?;
         self.flush_pending_caption()?;
         self.announce_doclang_page()?;
         self.geometry.page = self.geometry.page.map(|page| page.saturating_add(1));

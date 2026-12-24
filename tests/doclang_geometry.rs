@@ -363,6 +363,7 @@ async fn a_page_break_that_holds_something_says_it_was_skipped() {
         ("words", true),
         ("<text>words</text>", true),
         ("&#65;", true),
+        ("&#32;", false),
         ("<x/>", true),
         ("<![CDATA[words]]>", true),
     ] {
@@ -462,6 +463,14 @@ async fn a_picture_keeps_its_box_with_and_without_an_image() {
             ),
             vec![("a.png", Some(1), boxed)],
         ),
+        // A blank is a blank, however it is written.
+        (
+            format!(
+                "<picture>&#13;\n{}&#32;<src uri=\"a.png\"/></picture>",
+                head.replace("/>", "/>&#xD;")
+            ),
+            vec![("a.png", Some(1), boxed)],
+        ),
         (
             format!("<picture uri=\"a.png\"><layer>furniture<x/></layer>{head}</picture>"),
             vec![("a.png", Some(1), boxed)],
@@ -501,6 +510,63 @@ async fn a_picture_keeps_its_box_with_and_without_an_image() {
             "a picture that names no image claims none: {body}"
         );
     }
+}
+
+/// `layer`, `href` and `xref` are empty elements. What one holds all the same
+/// comes after the picture around it, whose head is over then.
+#[tokio::test]
+async fn an_item_inside_a_pictures_head_comes_after_the_picture() {
+    let client = client().await;
+    let head = at([5, 6, 7, 8]);
+    let boxed = Some((5.0, 6.0, 7.0, 8.0));
+    for (inside, items) in [
+        ("<text>in</text>", vec!["in"]),
+        ("<caption>in</caption>", vec!["in"]),
+        ("<picture uri=\"b.png\"/>", vec!["b.png"]),
+        (
+            "<picture uri=\"b.png\"><xref><text>in</text></xref></picture>",
+            vec!["b.png", "in"],
+        ),
+        ("<table><fcel/>cell<nl/></table>", vec![]),
+        ("<page_break/>", vec![]),
+    ] {
+        for (before, after, expected) in [("", &*head, None), (&*head, "", boxed)] {
+            let xml = doclang(&format!(
+                "<picture uri=\"a.png\">{before}<layer>{inside}</layer>{after}</picture>"
+            ));
+            let events = parse_ok(&client, &xml, options()).await;
+            let placed = placed(&events);
+            let (reference, page, place) = placed[0];
+            assert_eq!((reference, place), ("a.png", expected), "{xml}");
+            // None where nothing before it said that there are pages.
+            assert_eq!(page.unwrap_or(1), 1, "{xml}");
+            let rest: Vec<&str> = placed[1..].iter().map(|item| item.0).collect();
+            assert_eq!(rest, items, "{xml}");
+            let indexes: Vec<u64> = text_items(&events).iter().map(|item| item.index).collect();
+            assert!(indexes.is_sorted(), "{xml}: {indexes:?}");
+            // Tables too: only the document's info and its page come before.
+            let first = events
+                .iter()
+                .find(|event| !matches!(event.event, Some(Event::Info(_) | Event::Page(_))));
+            assert!(
+                matches!(
+                    first.and_then(|e| e.event.as_ref()),
+                    Some(Event::TextItem(_))
+                ),
+                "{xml}"
+            );
+        }
+    }
+    // Locations after the head are nobody's, a second reference's neither.
+    let xml = doclang(&format!(
+        "<picture uri=\"a.png\"><layer><text>in</text></layer>{head}<src uri=\"b.png\"/></picture>"
+    ));
+    let events = parse_ok(&client, &xml, options()).await;
+    let boxes: Vec<_> = placed(&events)
+        .iter()
+        .map(|item| (item.0, item.2))
+        .collect();
+    assert_eq!(boxes, [("a.png", None), ("in", None), ("b.png", None)]);
 }
 
 #[tokio::test]
@@ -695,6 +761,12 @@ async fn a_box_converted_before_the_grid_is_known_is_dropped() {
     assert_eq!(placed(&events), [("c", Some(1), None)]);
     assert!(warned(&events, pb::WarningCode::MalformedValue));
 
+    // Before the head, where only what waits like a caption may still be.
+    let xml = doclang(&format!("<caption>{own}c</caption><head>{grid}</head>"));
+    let events = parse_ok(&client, &xml, options()).await;
+    assert_eq!(placed(&events), [("c", Some(1), None)]);
+    assert!(warned(&events, pb::WarningCode::MalformedValue));
+
     let xml = doclang(&format!("<head>{grid}<title>{own}t</title></head>"));
     let events = parse_ok(&client, &xml, options()).await;
     assert_eq!(
@@ -711,6 +783,10 @@ async fn a_document_that_breaks_off_delivers_what_came_before() {
     for (xml, item) in [
         (format!("<head><title>{box_at}t</title>"), "t"),
         (format!("<picture uri=\"a.png\">{box_at}"), "a.png"),
+        (
+            format!("<picture uri=\"a.png\">{box_at}<layer><picture>"),
+            "a.png",
+        ),
     ] {
         let parse = common::LiveParse::start(&client, options()).await;
         parse.send(&format!("<doclang version=\"0.7\">{xml}")).await;

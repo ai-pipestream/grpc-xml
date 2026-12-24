@@ -593,7 +593,7 @@ impl<R: BufRead> Driver<'_, R> {
             return;
         }
         self.append_own_text(&text, false);
-        self.end_picture_head();
+        self.end_picture_head_at(&text);
     }
 
     // -------------------------------------------------------------- own text
@@ -1028,7 +1028,7 @@ impl<R: BufRead> Driver<'_, R> {
                     }
                 }
                 Step::Text(text) | Step::CData(text) => held |= !text.trim().is_empty(),
-                Step::GeneralRef { .. } => held = true,
+                Step::GeneralRef { resolved, .. } => held |= !super::is_blank(resolved.as_deref()),
                 Step::Eof => {
                     return Err(ParseError::Truncated(
                         "input ended inside a skipped element".to_owned(),
