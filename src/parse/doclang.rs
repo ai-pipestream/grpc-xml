@@ -28,6 +28,15 @@ const MAX_HELD: usize = 64;
 /// The unit of a page measured in steps of its grid.
 const GRID_UNIT: &str = "grid";
 
+/// The document's head, which may state the grid. Only the first one is the
+/// document's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Head {
+    Expected,
+    Open,
+    Over,
+}
+
 /// What the `DocLang` mapping remembers between elements.
 pub(super) struct Geometry {
     /// The current 1-based page, once the document is known to have pages.
@@ -36,10 +45,7 @@ pub(super) struct Geometry {
     announced: bool,
     /// Steps of the grid along the width and the height.
     grid: (f64, f64),
-    /// True while the document's head is open and may still state the grid.
-    in_head: bool,
-    /// True once a head began. A second one is not the document's.
-    head_seen: bool,
+    head: Head,
     /// True once a `location` was counted on a resolution of its own while
     /// the document could still state another grid than the one known so far.
     converted: bool,
@@ -61,8 +67,7 @@ impl Geometry {
             page: paged.then_some(1),
             announced: false,
             grid: (DEFAULT_GRID, DEFAULT_GRID),
-            in_head: false,
-            head_seen: false,
+            head: Head::Expected,
             converted: false,
             held: Vec::new(),
             pictures: Vec::new(),
@@ -150,13 +155,13 @@ impl<R: BufRead> Driver<'_, R> {
             }
             "head" if depth == 1 => {
                 let geometry = &mut self.geometry;
-                geometry.in_head = !geometry.announced && !geometry.head_seen;
-                geometry.head_seen = true;
+                let first = geometry.head == Head::Expected && !geometry.announced;
+                geometry.head = if first { Head::Open } else { Head::Over };
                 Ok(())
             }
             "default_resolution" if self.capture.is_none() => {
                 // The first one in the head is the document's.
-                if depth != 2 || !self.geometry.in_head || self.geometry.announced {
+                if depth != 2 || self.geometry.head != Head::Open || self.geometry.announced {
                     self.warn(
                         pb::WarningCode::MalformedValue,
                         "a default_resolution that is not the first in the head, before anything \
@@ -229,7 +234,7 @@ impl<R: BufRead> Driver<'_, R> {
 
     /// The grid is known now: let out what waited for it.
     pub(super) fn end_doclang_head(&mut self) -> Result<(), ParseError> {
-        self.geometry.in_head = false;
+        self.geometry.head = Head::Over;
         if self.geometry.held.is_empty() {
             return Ok(());
         }
@@ -260,7 +265,7 @@ impl<R: BufRead> Driver<'_, R> {
             self.send_held_pictures()?;
         }
         let geometry = &mut self.geometry;
-        if !geometry.in_head || geometry.announced || geometry.page.is_none() {
+        if geometry.head != Head::Open || geometry.announced || geometry.page.is_none() {
             return Ok(Some(event));
         }
         geometry.held.push(event);
@@ -345,7 +350,7 @@ impl<R: BufRead> Driver<'_, R> {
     /// The end tag of the element at `depth`. A picture that names no image
     /// is still an item when it says where it is.
     pub(super) fn doclang_end(&mut self, depth: usize) -> Result<(), ParseError> {
-        if depth == 2 && self.geometry.in_head {
+        if depth == 2 && self.geometry.head == Head::Open {
             self.end_doclang_head()?;
         }
         if self

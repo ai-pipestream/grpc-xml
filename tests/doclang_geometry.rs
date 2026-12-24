@@ -12,7 +12,9 @@ use common::{client, options, parse_bytes_ok, parse_ok, status, text_items, warn
 use grpc_xml::document::v1 as doc;
 use grpc_xml::document_fold::integrity_errors;
 use grpc_xml::proto::v1 as pb;
+use grpc_xml::proto::v1::xml_parse_service_client::XmlParseServiceClient;
 use pb::parse_xml_response::Event;
+use tonic::transport::Channel;
 
 type Corners = (f64, f64, f64, f64);
 
@@ -309,10 +311,9 @@ async fn an_axis_the_document_leaves_out_has_512_steps() {
 #[tokio::test]
 async fn eight_locations_make_the_box_around_them_wherever_they_lie() {
     let client = client().await;
-    let points: String = [100, -20, 600, 30, 590, 80, 90, 25]
-        .iter()
+    let points = [100, -20, 600, 30, 590, 80, 90, 25]
         .map(|value| format!("<location value=\"{value}\"/>"))
-        .collect();
+        .concat();
     let events = parse_ok(
         &client,
         &doclang(&format!("<text>{points}a</text>")),
@@ -385,6 +386,40 @@ async fn a_page_break_that_holds_something_says_it_was_skipped() {
     }
 }
 
+/// The items of a body with one picture whose box is 5, 6, 7, 8, and the
+/// picture in the document.
+async fn picture_case(
+    client: &XmlParseServiceClient<Channel>,
+    body: &str,
+    expected: &[(&str, Option<u32>, Option<Corners>)],
+) {
+    let events = parse_ok(client, &doclang(body), with_document()).await;
+    assert_eq!(placed(&events), expected, "{body}");
+    let indexes: Vec<u64> = text_items(&events).iter().map(|item| item.index).collect();
+    assert_eq!(
+        indexes,
+        (0..indexes.len() as u64).collect::<Vec<_>>(),
+        "{body}"
+    );
+    assert_eq!(
+        status(&events).counts.expect("counts").text_items,
+        expected.len() as u64,
+        "{body}"
+    );
+    let picture = &document(&events).pictures[0];
+    assert_eq!(picture.prov.len(), 1, "{body}");
+    assert_eq!(
+        prov_corners(&picture.prov[0]),
+        Some((5.0, 6.0, 7.0, 8.0)),
+        "{body}"
+    );
+    assert_eq!(
+        picture.image.is_some(),
+        body.contains("png") && !expected[0].0.is_empty(),
+        "a picture that names no image claims none: {body}"
+    );
+}
+
 #[tokio::test]
 async fn a_picture_keeps_its_box_with_and_without_an_image() {
     let client = client().await;
@@ -435,6 +470,17 @@ async fn a_picture_keeps_its_box_with_and_without_an_image() {
             format!("<picture>{head}</picture>"),
             vec![("", Some(1), boxed)],
         ),
+    ] {
+        picture_case(&client, &body, &expected).await;
+    }
+}
+
+#[tokio::test]
+async fn a_pictures_box_comes_from_its_own_head_only() {
+    let client = client().await;
+    let head = at([5, 6, 7, 8]);
+    let boxed = Some((5.0, 6.0, 7.0, 8.0));
+    for (body, expected) in [
         // Only the head of the picture itself counts, and once.
         (
             format!(
@@ -489,27 +535,7 @@ async fn a_picture_keeps_its_box_with_and_without_an_image() {
             ],
         ),
     ] {
-        let events = parse_ok(&client, &doclang(&body), with_document()).await;
-        assert_eq!(placed(&events), expected, "{body}");
-        let indexes: Vec<u64> = text_items(&events).iter().map(|item| item.index).collect();
-        assert_eq!(
-            indexes,
-            (0..indexes.len() as u64).collect::<Vec<_>>(),
-            "{body}"
-        );
-        assert_eq!(
-            status(&events).counts.expect("counts").text_items,
-            expected.len() as u64,
-            "{body}"
-        );
-        let picture = &document(&events).pictures[0];
-        assert_eq!(picture.prov.len(), 1, "{body}");
-        assert_eq!(prov_corners(&picture.prov[0]), boxed, "{body}");
-        assert_eq!(
-            picture.image.is_some(),
-            body.contains("png") && !expected[0].0.is_empty(),
-            "a picture that names no image claims none: {body}"
-        );
+        picture_case(&client, &body, &expected).await;
     }
 }
 
@@ -563,11 +589,11 @@ async fn an_item_inside_a_pictures_head_comes_after_the_picture() {
         "<picture uri=\"a.png\"><layer><text>in</text></layer>{head}<src uri=\"b.png\"/></picture>"
     ));
     let events = parse_ok(&client, &xml, options()).await;
-    let boxes: Vec<_> = placed(&events)
+    let places: Vec<_> = placed(&events)
         .iter()
         .map(|item| (item.0, item.2))
         .collect();
-    assert_eq!(boxes, [("a.png", None), ("in", None), ("b.png", None)]);
+    assert_eq!(places, [("a.png", None), ("in", None), ("b.png", None)]);
 }
 
 #[tokio::test]
@@ -709,7 +735,10 @@ async fn a_title_in_the_head_waits_for_the_grid() {
 #[tokio::test]
 async fn a_head_does_not_hold_back_without_a_bound() {
     let client = client().await;
-    let titles: String = (0..100).map(|n| format!("<title>t{n}</title>")).collect();
+    let titles = (0..100)
+        .map(|n| format!("<title>t{n}</title>"))
+        .collect::<Vec<_>>()
+        .concat();
     let xml = doclang(&format!(
         "<head>{titles}<default_resolution width=\"9\" height=\"9\"/></head><page_break/>"
     ));
