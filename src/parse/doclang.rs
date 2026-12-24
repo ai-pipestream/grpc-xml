@@ -49,8 +49,8 @@ pub(super) struct Geometry {
     /// The open `picture` elements, innermost last. Their boxes follow their
     /// start tags.
     pictures: Vec<Picture>,
-    /// True while one of them may hold an item back.
-    pictures_wait: bool,
+    /// How many of them hold an item back.
+    waiting: usize,
 }
 
 impl Geometry {
@@ -66,7 +66,7 @@ impl Geometry {
             converted: false,
             held: Vec::new(),
             pictures: Vec::new(),
-            pictures_wait: false,
+            waiting: 0,
         }
     }
 
@@ -296,7 +296,7 @@ impl<R: BufRead> Driver<'_, R> {
         item: Option<pb::TextItem>,
     ) -> Result<(), ParseError> {
         if local != "src" {
-            self.geometry.pictures_wait |= item.is_some();
+            self.geometry.waiting += usize::from(item.is_some());
             self.geometry.pictures.push(Picture {
                 depth: self.stack.len(),
                 corners: Corners::default(),
@@ -323,7 +323,7 @@ impl<R: BufRead> Driver<'_, R> {
     /// Send the items open pictures wait with, the outermost first. Their
     /// heads are over with that.
     fn send_held_pictures(&mut self) -> Result<(), ParseError> {
-        if !std::mem::take(&mut self.geometry.pictures_wait) {
+        if std::mem::take(&mut self.geometry.waiting) == 0 {
             return Ok(());
         }
         let mut ready = Vec::new();
