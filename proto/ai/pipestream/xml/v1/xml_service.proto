@@ -182,7 +182,8 @@ message ParseXmlResponse {
     // `ParseOptions.emit_source_metadata` is set.
     MetaItem meta_item = 10;
 
-    // A page of an archive dialect opens. The items on it follow.
+    // A page of an archive dialect or of a DocLang document opens. The items
+    // on it follow.
     Page page = 11;
 
     // One XBRL footnote or label declared inside the instance.

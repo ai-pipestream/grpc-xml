@@ -115,7 +115,7 @@ exactly one `status` last.
 | `fact` | One XBRL fact with its context and unit resolved inline |
 | `html_island` | An XHTML fragment, re-serialized, for the HTML collector |
 | `meta_item` | One decoded metadata record: a date, an identifier, a classification code, licence terms, a funding award, a cited reference. Only when `emit_source_metadata` was set |
-| `page` | One page of an archive dialect opens: its number, its extent and the unit they are measured in. Archive dialects only |
+| `page` | One page of an archive dialect opens: its number, its extent and the unit they are measured in. For the archive dialects, and for a DocLang document with a `page_break` or with a `location` on an item other than a table |
 | `xbrl_note` | One XBRL footnote or label declared inside the instance, with the facts its arcs attach it to |
 | `document` | The whole parse folded into one `Document`. Only when `emit_document` was set, exactly once, immediately before `status` |
 | `status` | `ParseStatus`: dialect, counts, aggregated warnings, bytes consumed, elapsed |
@@ -209,8 +209,9 @@ are no section `GroupItem`s; these dialects give the parser real heading
 levels, so there is nothing to fill.
 
 Every item carries a `CollectorSource` (`collector = "xml"`, `model` = the
-dialect, `version` = this build, no `confidence`), and **no `prov`**: these
-dialects have no pages and no boxes. The source locators (positional path,
+dialect, `version` = this build, no `confidence`). Its `prov` holds the byte
+range of its element, and a page and a box where the source states them: a
+DocLang item that opens with its `<location>` elements has both. The source locators (positional path,
 element id, source role, ordinal, CDATA, `xml:lang`) ride on a typed
 `XmlSource` in the same `source` list, after the collector stamp; no item
 carries a `custom_fields` bag. Refs are dense and local (`#/texts/0`, `#/pictures/0`,
@@ -351,13 +352,13 @@ published DTD this repo can point at, so the mapper accepts a documented,
 permissive shape (see [`src/dialect.rs`](src/dialect.rs)). Point it at a real
 corpus before trusting it. Checked against the reference serializer's
 element vocabulary ([`tests/doclang_vocabulary.rs`](tests/doclang_vocabulary.rs)),
-these parts of that serialization are not mapped yet: `<location>` boxes and
-`<page_break>` (so a plain DocLang item has no provenance), an explicit
-`<layer>` on items other than page chrome, lists written as `<ldiv/>`
+these parts of that serialization are not mapped yet: the `<location>` box
+of a table or of a table cell, an explicit `<layer>` on items other than page chrome, lists written as `<ldiv/>`
 markers between item bodies (their text is dropped with an
 `UNMAPPED_ELEMENT` warning), OTSL tables (`fcel` / `nl` cells), and field
 regions outside a captured item. An element with no text is no item at all,
-where the reference serializer keeps an empty item to hold its box.
+where the reference serializer keeps an empty item to hold its box; only a
+picture that names no image is kept for its box, with an empty text.
 
 CALS `namest`/`nameend` column spans are not expanded through `colspec`;
 `colspan`, `rowspan` and `morerows` are, clamped to 1000 columns and 65534

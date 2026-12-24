@@ -422,9 +422,9 @@ async fn an_empty_element_is_no_item_and_never_an_empty_group() {
     ] {
         let events = parse_ok(&client, &doclang(&body), with_document()).await;
         // The reference serializer keeps an empty item so its box and layer
-        // survive. This reader reads neither from a plain DocLang document,
-        // so an empty item would carry nothing; it is dropped instead, and,
-        // unlike a tree-walking reader, never becomes a childless group.
+        // survive. A text item on this wire is never empty, so it is dropped
+        // instead, and, unlike a tree-walking reader, never becomes a
+        // childless group.
         assert_eq!(all_texts(&events), ["a"], "{body}");
         let document = document(&events);
         assert!(document.groups.is_empty(), "{body}: {:?}", document.groups);

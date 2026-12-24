@@ -310,7 +310,11 @@ impl EventQueue {
     /// a time, and one that works on each event may take minutes for that.
     pub async fn settle(&self) {
         let ended = Instant::now();
-        self.finish();
+        // Past the deadline the events are freed right below, so they must not
+        // count against the calls that may keep theirs.
+        if self.deadline.is_none_or(|deadline| deadline > ended) {
+            self.finish();
+        }
         loop {
             // Registered before the look at the queue, so that what happens
             // between the two is not missed.
@@ -693,8 +697,8 @@ mod tests {
         assert_eq!(queue.bytes.available_permits(), queue.capacity);
     }
 
-    /// Calls that look at the backlog at the same time do not all lose their
-    /// events for the room that one of them makes.
+    /// A call that finds the backlog too large keeps its events when another
+    /// has made the room before it goes.
     #[tokio::test]
     async fn no_more_events_are_freed_than_needed() {
         let (queue, _stream) = queue_with_backlog(STALL, None, 1_500);
@@ -820,6 +824,7 @@ mod tests {
         assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
         assert!(matches!(deliver(&queue, trailer()).await, Delivery::Sent));
         let taken = queue.lock().taken;
+        queue.finish();
         assert!(stream.next().await.expect("an event").is_ok());
         assert!(!queue.abandon(queue.stalled(), Some(taken)));
         let (events, status) = ending(&mut stream).await;

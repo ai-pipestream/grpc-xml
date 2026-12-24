@@ -27,10 +27,10 @@
 //!   the whole nesting model, and it is why this fold builds no section
 //!   `GroupItem`s: filler groups exist to patch skipped heading levels, and
 //!   our levels come straight from the parser.
-//! - **Provenance honesty.** An item carries `prov` when the source states
-//!   coordinates, which among these dialects means the hOCR pages of a
-//!   Google Books export and nothing else. The single-document dialects have
-//!   no pages and no boxes, so their items carry none. Source locators — the
+//! - **Provenance honesty.** An item carries a page and a box when the source
+//!   states them, which the hOCR pages of a Google Books export and the
+//!   `location` elements of `DocLang` do. The other dialects have neither,
+//!   and their items claim neither. Source locators — the
 //!   positional path, the element id, the source's own role vocabulary, the
 //!   ordinal — ride on each item's typed `XmlSource`, beside its collector
 //!   stamp, where they are data rather than a fabricated coordinate. No item
@@ -877,9 +877,8 @@ impl DocumentFold {
                 parent: Some(reference(&parent)),
                 content_layer: layer as i32,
                 label: doc_label(label) as i32,
-                // Provenance only where the source has coordinates. The
-                // single-document dialects have no pages and no boxes, and
-                // an invented one would outlive the honesty of this comment.
+                // A page and a box only where the source has them: an
+                // invented one would outlive the honesty of this comment.
                 prov: provenance(item),
                 orig: item.text.clone(),
                 text: item.text.clone(),
@@ -1163,6 +1162,7 @@ impl DocumentFold {
                 .map(|p| {
                     vec![doc::ProvenanceItem {
                         page_no: int(p),
+                        bbox: item.bbox.as_ref().map(box_of),
                         ..doc::ProvenanceItem::default()
                     }]
                 })
@@ -1648,11 +1648,9 @@ impl DocumentFold {
 ///
 /// A source is located in whatever space it actually has, which is what
 /// `ProvenanceItem`'s several coordinate slots are for. The archive dialects
-/// have a page and a box: hOCR states it in image pixels with the origin at
-/// the top left, which is what `COORD_ORIGIN_TOPLEFT` means, and the unit is
-/// on the page. The single-document dialects have no page and no box, but
-/// they do have the byte range their element occupies, and a byte range is a
-/// real coordinate rather than a fabricated one. Either way the character
+/// have a page and a box, and so does a `DocLang` document; the unit is on the
+/// page. A single document also has the byte range its element occupies, and a
+/// byte range is a real coordinate rather than a fabricated one. Either way the character
 /// span covers the whole item, because both bound the item rather than any
 /// part of it.
 fn provenance(item: &pb::TextItem) -> Vec<doc::ProvenanceItem> {
@@ -1660,17 +1658,19 @@ fn provenance(item: &pb::TextItem) -> Vec<doc::ProvenanceItem> {
         start: 0,
         end: int_from_usize(item.text.chars().count()),
     });
+    let byte_range =
+        (item.byte_start.zip(item.byte_end)).map(|(start, end)| doc::ByteSpan { start, end });
     if let (Some(bbox), Some(page_no)) = (item.bbox.as_ref(), item.page_no) {
-        // The line's own box first, covering the whole item, then one entry
-        // per word the source boxed. `prov` is repeated precisely so an item
-        // can be located at more than one grain, and a word box is the only
-        // thing in hOCR that says where *inside* a line a word is: a
-        // consumer highlighting a search hit on the page scan needs the
-        // word, and the line cannot give it.
+        // The item's own box first, then one entry per word the source
+        // boxed. `prov` is repeated precisely so an item can be located at
+        // more than one grain, and a word box is the only thing in hOCR that
+        // says where *inside* a line a word is: a consumer highlighting a
+        // search hit on the page scan needs the word.
         let mut prov = Vec::with_capacity(1 + item.words.len());
         prov.push(doc::ProvenanceItem {
             page_no: int(page_no),
             bbox: Some(box_of(bbox)),
+            byte_range,
             charspan,
             ..doc::ProvenanceItem::default()
         });
@@ -1690,10 +1690,10 @@ fn provenance(item: &pb::TextItem) -> Vec<doc::ProvenanceItem> {
         }));
         return prov;
     }
-    if let (Some(start), Some(end)) = (item.byte_start, item.byte_end) {
+    if byte_range.is_some() {
         return vec![doc::ProvenanceItem {
             page_no: item.page_no.map_or(0, int),
-            byte_range: Some(doc::ByteSpan { start, end }),
+            byte_range,
             charspan,
             ..doc::ProvenanceItem::default()
         }];
@@ -1709,9 +1709,8 @@ fn provenance(item: &pb::TextItem) -> Vec<doc::ProvenanceItem> {
         .unwrap_or_default()
 }
 
-/// One wire box as the Document plane's own. hOCR states coordinates in
-/// image pixels with the origin at the top left, which is what
-/// `COORD_ORIGIN_TOPLEFT` means; the unit is on the page.
+/// One wire box as the Document plane's own. hOCR and `DocLang` both count
+/// from the top left; the unit is on the page.
 fn box_of(bbox: &pb::BoundingBox) -> doc::BoundingBox {
     doc::BoundingBox {
         l: bbox.left,
