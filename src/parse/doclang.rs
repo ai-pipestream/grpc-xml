@@ -172,6 +172,9 @@ impl<R: BufRead> Driver<'_, R> {
                             item.bbox = None;
                         }
                     }
+                    if let Some(caption) = &mut self.pending_caption {
+                        caption.bbox = None;
+                    }
                 }
                 self.geometry.grid = (
                     self.grid_axis(attrs, "width"),
@@ -182,15 +185,20 @@ impl<R: BufRead> Driver<'_, R> {
             // What a picture may state before its locations.
             "label" | "thread" | "xref" | "href" | "layer" => Ok(()),
             // Any other child ends the picture's head.
-            _ => {
-                if let Some(picture) = self.geometry.pictures.last_mut()
-                    && picture.depth == depth
-                {
-                    picture.head_over = true;
-                }
-                self.send_held_picture()
-            }
+            _ if self.end_picture_head() => self.send_held_picture(),
+            _ => Ok(()),
         }
+    }
+
+    /// Something came that is not part of an item's head. True when it is in
+    /// a picture itself, whose head is over with it.
+    pub(super) fn end_picture_head(&mut self) -> bool {
+        let depth = self.stack.len();
+        let picture = self.geometry.pictures.last_mut();
+        picture
+            .filter(|picture| picture.depth == depth)
+            .map(|picture| picture.head_over = true)
+            .is_some()
     }
 
     /// The steps along one axis of the document's grid. Each axis has its own
@@ -217,6 +225,15 @@ impl<R: BufRead> Driver<'_, R> {
         self.announce_doclang_page()
     }
 
+    /// The document broke off: let out what still waited for the grid or for
+    /// a box. The error is the one to report, not a client that has gone
+    /// meanwhile.
+    pub(super) fn deliver_held_back(&mut self) {
+        let _ = self
+            .end_doclang_head()
+            .and_then(|()| self.send_held_picture());
+    }
+
     /// Hold back an event of the head that goes out after a page, whose size
     /// the head may still state. Returns the event when it need not wait.
     pub(super) fn hold_for_grid(
@@ -232,6 +249,23 @@ impl<R: BufRead> Driver<'_, R> {
             self.end_doclang_head()?;
         }
         Ok(None)
+    }
+
+    /// A `page_break`, which `DocLang` defines as an empty element.
+    pub(super) fn doclang_page_break(
+        &mut self,
+        local: &str,
+        qname: &str,
+    ) -> Result<(), ParseError> {
+        self.next_doclang_page()?;
+        self.count_child(local, qname);
+        if self.consume_subtree()? {
+            self.warn(
+                pb::WarningCode::UnmappedElement,
+                &format!("what a <{qname}> held was skipped: it is an empty element"),
+            );
+        }
+        Ok(())
     }
 
     /// Take a picture in: `item` is what its reference made, on the element

@@ -33,10 +33,7 @@ impl<R: BufRead> Driver<'_, R> {
         self.read_prolog()?;
         let read = self.content_loop();
         if read.is_err() {
-            // A document that breaks off in its head still delivers what came
-            // before that. The error is the one to report, not a client that
-            // has gone meanwhile.
-            let _ = self.end_doclang_head();
+            self.deliver_held_back();
         }
         read?;
         self.read_epilog()?;
@@ -366,16 +363,7 @@ impl<R: BufRead> Driver<'_, R> {
                 self.push_frame(local, qname);
                 self.begin_table(attrs)?;
             }
-            Action::PageBreak => {
-                self.next_doclang_page()?;
-                self.count_child(local, qname);
-                if self.consume_subtree()? {
-                    self.warn(
-                        pb::WarningCode::UnmappedElement,
-                        &format!("what a <{qname}> held was skipped: it is an empty element"),
-                    );
-                }
-            }
+            Action::PageBreak => self.doclang_page_break(local, qname)?,
             Action::Caption => {
                 self.push_frame(local, qname);
                 self.begin_capture(
@@ -540,6 +528,7 @@ impl<R: BufRead> Driver<'_, R> {
             return;
         }
         if !text.trim().is_empty() {
+            self.end_picture_head();
             let element = self.stack.last().map_or("document", |f| f.qname.as_str());
             self.warn(
                 pb::WarningCode::UnmappedElement,
@@ -604,6 +593,7 @@ impl<R: BufRead> Driver<'_, R> {
             return;
         }
         self.append_own_text(&text, false);
+        self.end_picture_head();
     }
 
     // -------------------------------------------------------------- own text

@@ -363,6 +363,8 @@ async fn a_page_break_that_holds_something_says_it_was_skipped() {
         ("words", true),
         ("<text>words</text>", true),
         ("&#65;", true),
+        ("<x/>", true),
+        ("<![CDATA[words]]>", true),
     ] {
         let xml = doclang(&format!(
             "<text>a</text><page_break>{inside}</page_break><text>b</text>"
@@ -447,6 +449,22 @@ async fn a_picture_keeps_its_box_with_and_without_an_image() {
                 at([9, 9, 9, 9])
             ),
             vec![("Fig. 1", Some(1), None), ("", Some(1), boxed)],
+        ),
+        // And with text, but not with what a part of its head holds.
+        (
+            format!("<picture>{head}words{}</picture>", at([300, 300, 400, 400])),
+            vec![("", Some(1), boxed)],
+        ),
+        (
+            format!(
+                "<picture uri=\"a.png\">{head}&#65;{}</picture>",
+                at([300, 300, 400, 400])
+            ),
+            vec![("a.png", Some(1), boxed)],
+        ),
+        (
+            format!("<picture uri=\"a.png\"><layer>furniture<x/></layer>{head}</picture>"),
+            vec![("a.png", Some(1), boxed)],
         ),
         // The caption has a box of its own, and comes before its picture's
         // reference as it does in the source.
@@ -671,6 +689,12 @@ async fn a_box_converted_before_the_grid_is_known_is_dropped() {
     assert_eq!(placed(&events), [("t", Some(1), None)]);
     assert!(warned(&events, pb::WarningCode::MalformedValue));
 
+    // A caption waits elsewhere, for what it belongs to.
+    let xml = doclang(&format!("<head><caption>{own}c</caption>{grid}</head>"));
+    let events = parse_ok(&client, &xml, options()).await;
+    assert_eq!(placed(&events), [("c", Some(1), None)]);
+    assert!(warned(&events, pb::WarningCode::MalformedValue));
+
     let xml = doclang(&format!("<head>{grid}<title>{own}t</title></head>"));
     let events = parse_ok(&client, &xml, options()).await;
     assert_eq!(
@@ -681,29 +705,30 @@ async fn a_box_converted_before_the_grid_is_known_is_dropped() {
 }
 
 #[tokio::test]
-async fn a_document_that_breaks_off_in_its_head_delivers_what_came_before() {
+async fn a_document_that_breaks_off_delivers_what_came_before() {
     let client = client().await;
-    let parse = common::LiveParse::start(&client, options()).await;
-    parse
-        .send(&format!(
-            "<doclang version=\"0.7\"><head><title>{}t</title>",
-            at([1, 2, 3, 4])
-        ))
-        .await;
-    let common::LiveParse {
-        requests,
-        mut events,
-    } = parse;
-    drop(requests);
-    let mut seen = Vec::new();
-    let error = loop {
-        match events.message().await {
-            Ok(Some(event)) => seen.push(event),
-            Ok(None) => panic!("a document that breaks off is an error"),
-            Err(error) => break error,
-        }
-    };
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert_eq!(pages(&seen), [grid(1)]);
-    assert_eq!(placed(&seen), [("t", Some(1), Some((1.0, 2.0, 3.0, 4.0)))]);
+    let box_at = at([1, 2, 3, 4]);
+    for (xml, item) in [
+        (format!("<head><title>{box_at}t</title>"), "t"),
+        (format!("<picture uri=\"a.png\">{box_at}"), "a.png"),
+    ] {
+        let parse = common::LiveParse::start(&client, options()).await;
+        parse.send(&format!("<doclang version=\"0.7\">{xml}")).await;
+        let common::LiveParse {
+            requests,
+            mut events,
+        } = parse;
+        drop(requests);
+        let mut seen = Vec::new();
+        let error = loop {
+            match events.message().await {
+                Ok(Some(event)) => seen.push(event),
+                Ok(None) => panic!("a document that breaks off is an error"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(pages(&seen), [grid(1)]);
+        assert_eq!(placed(&seen), [(item, Some(1), Some((1.0, 2.0, 3.0, 4.0)))]);
+    }
 }
