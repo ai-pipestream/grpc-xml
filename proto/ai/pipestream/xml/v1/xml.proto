@@ -629,7 +629,7 @@ message TextItem {
   // Where the item sits on its page, in the coordinates the preceding
   // `Page` event names. Set only where the source has real coordinates: the
   // hOCR pages of a Google Books export, and DocLang items that open with
-  // four `location` elements.
+  // `location` elements. A DocLang box may reach past its page.
   optional BoundingBox bbox = 12;
 
   // Page the item is on, matching a `Page.page_no`. Always set with `bbox`.
@@ -1357,8 +1357,7 @@ message ParseCounts {
   // XML elements the parser visited, including ones that produced nothing.
   uint64 elements_visited = 8;
 
-  // Pages mapped from an archive manifest. Zero for the single-document
-  // dialects, which have no page structure to count.
+  // `Page` events sent. Zero for a document without pages.
   uint64 pages = 9;
 
   // `MetaItem` events sent.

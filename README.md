@@ -115,7 +115,7 @@ exactly one `status` last.
 | `fact` | One XBRL fact with its context and unit resolved inline |
 | `html_island` | An XHTML fragment, re-serialized, for the HTML collector |
 | `meta_item` | One decoded metadata record: a date, an identifier, a classification code, licence terms, a funding award, a cited reference. Only when `emit_source_metadata` was set |
-| `page` | One page of an archive dialect opens: its number, its extent and the unit they are measured in. Archive dialects only |
+| `page` | One page of an archive dialect opens: its number, its extent and the unit they are measured in. For the archive dialects, and for a DocLang document with a `page_break` or a `location` |
 | `xbrl_note` | One XBRL footnote or label declared inside the instance, with the facts its arcs attach it to |
 | `document` | The whole parse folded into one `Document`. Only when `emit_document` was set, exactly once, immediately before `status` |
 | `status` | `ParseStatus`: dialect, counts, aggregated warnings, bytes consumed, elapsed |

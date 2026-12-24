@@ -361,7 +361,8 @@ impl<R: BufRead> Driver<'_, R> {
             }
             Action::PageBreak => {
                 self.next_doclang_page()?;
-                self.skip_subtree(local, qname)?;
+                self.count_child(local, qname);
+                self.consume_subtree()?;
             }
             Action::Caption => {
                 self.push_frame(local, qname);
@@ -1285,6 +1286,10 @@ impl<R: BufRead> Driver<'_, R> {
         mut event: pb::parse_xml_response::Event,
     ) -> Result<(), ParseError> {
         if !matches!(event, pb::parse_xml_response::Event::Info(_)) {
+            match self.hold_for_grid(event)? {
+                Some(ready) => event = ready,
+                None => return Ok(()),
+            }
             self.announce_doclang_page()?;
         }
         if let pb::parse_xml_response::Event::TextItem(item) = &mut event

@@ -143,19 +143,21 @@ with that box, `COORD_ORIGIN_TOPLEFT` (which is how hOCR writes coordinates)
 and a `charspan` covering the whole item, since a line's box bounds the line
 rather than any part of it.
 
-**DocLang pages and boxes.** An item opens with four `location` elements:
-left, top, right and bottom, in steps of a grid laid over the page, 512 by
+**DocLang pages and boxes.** An item opens with four `location` elements,
+left, top, right and bottom, or with eight, the corners of a quadrilateral,
+of which the upright box around them is kept. They are in steps of a grid laid over the page, 512 by
 512 unless `default_resolution` in the head says otherwise. A `location`
 with a `resolution` of its own is counted on the page's grid. The document
 does not state how large the page really is, so the `page` event gives the
 grid as the extent and `unit = "grid"`. In a `.dclx` whose page image was
 read (which `emit_document` asks for) the page is as large as its image, and
-its boxes are turned into pixels with it, so a box always fits the page it
-is on. The first page is announced with the first thing that needs it: the
+its boxes are turned into pixels with it. A location may lie outside its
+page, and is passed on as it is. The first page is announced with the first thing that needs it: the
 first item of an archive with pages, the first `location` or `page_break`
 of a plain document. Items a plain document put before that are out already
-and name no page. A document with neither has no pages and claims none.
-Anything but four numbers makes no box and one `MALFORMED_VALUE` warning.
+and name no page. What the head sends, such as its title, waits for the grid
+the head may still state, and follows the page. A document with neither has no pages and claims none.
+Anything but four or eight numbers makes no box and one `MALFORMED_VALUE` warning.
 
 **Word boxes.** hOCR marks each word inside a line with its own box and its
 own `x_wconf` (`ocrx_word`), and those boxes are the only thing in the

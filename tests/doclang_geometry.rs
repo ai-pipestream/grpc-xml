@@ -280,8 +280,71 @@ async fn locations_that_are_not_four_numbers_make_no_box_and_say_so() {
         options(),
     )
     .await;
-    assert_eq!(pages(&events), [grid(1), grid(2)]);
+    // Each axis has a default of its own.
+    let page = |page_no| (page_no, Some(512.0), Some(9.0), "grid");
+    assert_eq!(pages(&events), [page(1), page(2)]);
     assert!(warned(&events, pb::WarningCode::MalformedValue));
+}
+
+#[tokio::test]
+async fn an_axis_the_document_leaves_out_has_512_steps() {
+    let client = client().await;
+    let events = parse_ok(
+        &client,
+        &doclang(&format!(
+            "<head><default_resolution width=\"1000\"/></head><text>{}a</text>",
+            at([900, 20, 950, 40])
+        )),
+        options(),
+    )
+    .await;
+    assert_eq!(pages(&events), [(1, Some(1000.0), Some(512.0), "grid")]);
+    assert_eq!(
+        placed(&events),
+        [("a", Some(1), Some((900.0, 20.0, 950.0, 40.0)))]
+    );
+    assert!(!warned(&events, pb::WarningCode::MalformedValue));
+}
+
+#[tokio::test]
+async fn eight_locations_make_the_box_around_them_wherever_they_lie() {
+    let client = client().await;
+    let points: String = [100, -20, 600, 30, 590, 80, 90, 25]
+        .iter()
+        .map(|value| format!("<location value=\"{value}\"/>"))
+        .collect();
+    let events = parse_ok(
+        &client,
+        &doclang(&format!("<text>{points}a</text>")),
+        options(),
+    )
+    .await;
+    assert_eq!(
+        placed(&events),
+        [("a", Some(1), Some((90.0, -20.0, 600.0, 80.0)))]
+    );
+    assert!(!warned(&events, pb::WarningCode::MalformedValue));
+}
+
+/// Every location asks whether text came before it. That must not read the
+/// same blanks again each time.
+#[tokio::test]
+async fn blanks_before_many_locations_are_read_once() {
+    let client = client().await;
+    let xml = doclang(&format!(
+        "<text>{}{}a</text>",
+        " ".repeat(500_000),
+        "<location value=\"1\"/>".repeat(50_000)
+    ));
+    let start = std::time::Instant::now();
+    let events = parse_ok(&client, &xml, options()).await;
+    // Once over is well under a second, once per location about 20 s.
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(8),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(placed(&events), [("a", Some(1), None)]);
 }
 
 #[tokio::test]
@@ -302,6 +365,33 @@ async fn a_picture_keeps_its_box_with_and_without_an_image() {
         (
             format!("<picture uri=\"a.png\">{head}<src uri=\"b.png\"/></picture>"),
             vec![("a.png", Some(1), boxed), ("b.png", Some(1), None)],
+        ),
+        // What an element may state before its locations.
+        (
+            format!(
+                "<picture uri=\"a.png\"><label value=\"logo\"/><thread thread_id=\"1\"/>\
+                 <href uri=\"x\"/><layer value=\"furniture\"/>{head}</picture>"
+            ),
+            vec![("a.png", Some(1), boxed)],
+        ),
+        // A picture in a picture, which goes out first because it ends first.
+        (
+            format!(
+                "<picture>{head}<group><picture>{head}</picture></group>\
+                 <picture>{head}<src uri=\"b.png\"/></picture></picture>"
+            ),
+            vec![
+                ("", Some(1), boxed),
+                ("b.png", Some(1), boxed),
+                ("", Some(1), boxed),
+            ],
+        ),
+        (
+            format!(
+                "<picture>{head}<picture>{}</picture><src uri=\"a.png\"/></picture>",
+                at([5, 6, 7, 8])
+            ),
+            vec![("", Some(1), boxed), ("a.png", Some(1), boxed)],
         ),
         (
             format!("<picture>{head}</picture>"),
@@ -347,7 +437,7 @@ async fn a_picture_keeps_its_box_with_and_without_an_image() {
         assert_eq!(prov_corners(&picture.prov[0]), boxed, "{body}");
         assert_eq!(
             picture.image.is_some(),
-            body.contains("png"),
+            !expected[0].0.is_empty(),
             "a picture that names no image claims none: {body}"
         );
     }
@@ -440,4 +530,86 @@ async fn an_archive_grid_is_read_before_its_first_page() {
     let events = parse_bytes_ok(&client, &archive, with_document()).await;
     assert_eq!(pages(&events).len(), 1);
     assert_eq!(status(&events).counts.expect("counts").pages, 1);
+}
+
+/// The specification's own example of a head has the title first.
+#[tokio::test]
+async fn a_title_in_the_head_waits_for_the_grid() {
+    let client = client().await;
+    let item = at([100, 200, 900, 950]);
+    let boxed = Some((100.0, 200.0, 900.0, 950.0));
+    let xml = |title: &str, resolution: &str| {
+        doclang(&format!(
+            "<head><title>{title}My doc</title>{resolution}</head>\
+             <text>{item}a</text><page_break/><text>{item}b</text>"
+        ))
+    };
+    let thousand = "<default_resolution width=\"1000\" height=\"1000\"/>";
+    let image = png(1000, 1000);
+    let archive = |xml: &str| dclx(xml, &[("pages/1.png", &image)]);
+
+    let events = parse_bytes_ok(&client, &archive(&xml("", thousand)), with_document()).await;
+    let page = |page_no, unit| (page_no, Some(1000.0), Some(1000.0), unit);
+    assert_eq!(pages(&events), [page(1, "px"), page(2, "grid")]);
+    assert_eq!(
+        placed(&events),
+        [
+            ("My doc", Some(1), None),
+            ("a", Some(1), boxed),
+            ("b", Some(2), boxed),
+        ]
+    );
+
+    // With a box of its own, in a document that is only known to have pages
+    // from that box on.
+    let events = parse_ok(&client, &xml(&item, thousand), options()).await;
+    assert_eq!(pages(&events), [page(1, "grid"), page(2, "grid")]);
+    assert_eq!(
+        placed(&events),
+        [
+            ("My doc", Some(1), boxed),
+            ("a", Some(1), boxed),
+            ("b", Some(2), boxed),
+        ]
+    );
+
+    // A head without a grid lets the title out when it ends.
+    let events = parse_bytes_ok(&client, &dclx(&xml("", ""), &[]), options()).await;
+    assert_eq!(pages(&events), [grid(1), grid(2)]);
+    assert_eq!(placed(&events)[0], ("My doc", Some(1), None));
+}
+
+#[tokio::test]
+async fn a_head_does_not_hold_back_without_a_bound() {
+    let client = client().await;
+    let titles: String = (0..100).map(|n| format!("<title>t{n}</title>")).collect();
+    let xml = doclang(&format!(
+        "<head>{titles}<default_resolution width=\"9\" height=\"9\"/></head><page_break/>"
+    ));
+    let events = parse_bytes_ok(&client, &dclx(&xml, &[]), options()).await;
+    // The page was out before the grid came, and the trailer says so.
+    assert_eq!(pages(&events), [grid(1), grid(2)]);
+    assert!(warned(&events, pb::WarningCode::MalformedValue));
+    let expected: Vec<String> = (0..100).map(|n| format!("t{n}")).collect();
+    let texts: Vec<&str> = placed(&events).iter().map(|item| item.0).collect();
+    assert_eq!(texts, expected);
+}
+
+#[tokio::test]
+async fn only_the_first_grid_in_the_head_counts() {
+    let client = client().await;
+    let other = "<default_resolution width=\"10\" height=\"10\"/>";
+    for xml in [
+        format!("<head><custom>{other}</custom></head><page_break/>"),
+        format!(
+            "<head><default_resolution width=\"512\" height=\"512\"/>{other}</head><page_break/>"
+        ),
+        format!("<text>a</text>{other}<page_break/>"),
+        format!("<head></head><group>{other}</group><page_break/>"),
+    ] {
+        let events = parse_ok(&client, &doclang(&xml), options()).await;
+        assert_eq!(pages(&events), [grid(1), grid(2)], "{xml}");
+        assert!(warned(&events, pb::WarningCode::MalformedValue), "{xml}");
+        assert!(!warned(&events, pb::WarningCode::UnmappedElement), "{xml}");
+    }
 }

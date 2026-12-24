@@ -3,12 +3,12 @@
 //! Where a `DocLang` item sits: the pages `<page_break/>` separates and the
 //! boxes `<location/>` states.
 //!
-//! An item opens with four empty `location` elements: left, top, right and
-//! bottom, counted in steps of a grid laid over the page, 512 by 512 unless
-//! the head's `default_resolution` says otherwise. The grid is therefore the
-//! extent of the page and `grid` its unit; the real size of the page is in no
-//! part of the format. The archive driver, which has the page images, turns
-//! both into pixels.
+//! An item opens with four empty `location` elements (left, top, right and
+//! bottom) or with eight, the corners of a quadrilateral. They count steps of
+//! a grid laid over the page, 512 by 512 unless the head's
+//! `default_resolution` says otherwise. The grid is therefore the extent of
+//! the page and `grid` its unit; the real size of the page is not stated. The
+//! archive driver, which has the page images, turns both into pixels.
 
 use std::io::BufRead;
 
@@ -19,6 +19,11 @@ use crate::sniff::Dialect;
 
 /// Steps of the grid along each axis when the document states none.
 const DEFAULT_GRID: f64 = 512.0;
+
+/// Most events held back while the document's head has not stated its grid. A
+/// head has one title and little else that is sent, and a hostile one must not
+/// collect without a bound.
+const MAX_HELD: usize = 64;
 
 /// The unit of a page measured in steps of its grid.
 const GRID_UNIT: &str = "grid";
@@ -31,8 +36,17 @@ pub(super) struct Geometry {
     announced: bool,
     /// Steps of the grid along the width and the height.
     grid: (f64, f64),
-    /// The open `picture`, whose box follows its start tag.
-    picture: Option<Picture>,
+    /// True while the document's head is open and may still state the grid.
+    in_head: bool,
+    /// True once a `location` in the head was counted on a resolution of its
+    /// own, against the grid known so far.
+    converted_in_head: bool,
+    /// Events of the head that wait for the grid, because the page they are
+    /// on goes out before them.
+    held: Vec<pb::parse_xml_response::Event>,
+    /// The open `picture` elements, innermost last. Their boxes follow their
+    /// start tags.
+    pictures: Vec<Picture>,
 }
 
 impl Geometry {
@@ -43,7 +57,10 @@ impl Geometry {
             page: paged.then_some(1),
             announced: false,
             grid: (DEFAULT_GRID, DEFAULT_GRID),
-            picture: None,
+            in_head: false,
+            converted_in_head: false,
+            held: Vec::new(),
+            pictures: Vec::new(),
         }
     }
 
@@ -56,11 +73,14 @@ impl Geometry {
 /// The values of the `location` elements at the head of one item.
 #[derive(Default)]
 pub(super) struct Corners {
-    values: [f64; 4],
-    /// How many came, more than four included.
+    values: [f64; 8],
+    /// How many came, more than eight included.
     count: usize,
     /// True when one of them was not a number.
     unreadable: bool,
+    /// How many bytes of the item's text are known to be blank, so that each
+    /// is looked at once however many locations follow it.
+    blank: usize,
 }
 
 /// An open `picture` element.
@@ -92,12 +112,15 @@ impl<R: BufRead> Driver<'_, R> {
                 // Only the head of an item states its box: a child of the
                 // item, before any of its text.
                 let corners = if let Some(capture) = self.capture.as_mut() {
-                    (capture.depth == depth && capture.text.trim().is_empty())
-                        .then_some(&mut capture.corners)
+                    let blank = capture.text[capture.corners.blank..].trim().is_empty();
+                    if blank {
+                        capture.corners.blank = capture.text.len();
+                    }
+                    (capture.depth == depth && blank).then_some(&mut capture.corners)
                 } else {
                     self.geometry
-                        .picture
-                        .as_mut()
+                        .pictures
+                        .last_mut()
                         .filter(|picture| picture.depth == depth)
                         .map(|picture| &mut picture.corners)
                 };
@@ -105,26 +128,86 @@ impl<R: BufRead> Driver<'_, R> {
                     return Ok(());
                 };
                 read_corner(corners, attrs, self.geometry.grid);
+                self.geometry.converted_in_head |=
+                    self.geometry.in_head && attrs.get("resolution").is_some();
                 if self.geometry.page.is_none() {
                     self.geometry.page = Some(1);
                 }
                 Ok(())
             }
-            "default_resolution" if self.capture.is_none() => {
-                if let (Some(width), Some(height)) = (steps(attrs, "width"), steps(attrs, "height"))
-                {
-                    self.geometry.grid = (width, height);
-                } else {
-                    self.warn(
-                        pb::WarningCode::MalformedValue,
-                        "a default_resolution without a positive width and height was passed over",
-                    );
-                }
+            "head" if depth == 1 => {
+                self.geometry.in_head = !self.geometry.announced;
                 Ok(())
             }
+            "default_resolution" if self.capture.is_none() => {
+                // The first one in the head is the document's.
+                if depth != 2 || !self.geometry.in_head || self.geometry.announced {
+                    self.warn(
+                        pb::WarningCode::MalformedValue,
+                        "a default_resolution that is not the first in the head, before anything \
+                         on a page, was passed over",
+                    );
+                    return Ok(());
+                }
+                if self.geometry.converted_in_head {
+                    self.warn(
+                        pb::WarningCode::MalformedValue,
+                        "a location with a resolution of its own came before default_resolution, \
+                         so its box is wrong",
+                    );
+                }
+                self.geometry.grid = (
+                    self.grid_axis(attrs, "width"),
+                    self.grid_axis(attrs, "height"),
+                );
+                self.end_doclang_head()
+            }
+            // What a picture may state before its locations.
+            "label" | "thread" | "xref" | "href" | "layer" => Ok(()),
             // Any other child ends the picture's head.
             _ => self.send_held_picture(),
         }
+    }
+
+    /// The steps along one axis of the document's grid. Each axis has its own
+    /// default.
+    fn grid_axis(&mut self, attrs: &Attrs, name: &str) -> f64 {
+        if attrs.get(name).is_none() {
+            return DEFAULT_GRID;
+        }
+        steps(attrs, name).unwrap_or_else(|| {
+            self.warn(
+                pb::WarningCode::MalformedValue,
+                "a default_resolution that is not a positive number was read as 512",
+            );
+            DEFAULT_GRID
+        })
+    }
+
+    /// The grid is known now: let out what waited for it.
+    fn end_doclang_head(&mut self) -> Result<(), ParseError> {
+        self.geometry.in_head = false;
+        if self.geometry.held.is_empty() {
+            return Ok(());
+        }
+        self.announce_doclang_page()
+    }
+
+    /// Hold back an event of the head that goes out after a page, whose size
+    /// the head may still state. Returns the event when it need not wait.
+    pub(super) fn hold_for_grid(
+        &mut self,
+        event: pb::parse_xml_response::Event,
+    ) -> Result<Option<pb::parse_xml_response::Event>, ParseError> {
+        let geometry = &mut self.geometry;
+        if !geometry.in_head || geometry.announced || geometry.page.is_none() {
+            return Ok(Some(event));
+        }
+        geometry.held.push(event);
+        if geometry.held.len() >= MAX_HELD {
+            self.end_doclang_head()?;
+        }
+        Ok(None)
     }
 
     /// Take a picture in: `item` is what its reference made, on the element
@@ -136,7 +219,7 @@ impl<R: BufRead> Driver<'_, R> {
         item: Option<pb::TextItem>,
     ) -> Result<(), ParseError> {
         if local != "src" {
-            self.geometry.picture = Some(Picture {
+            self.geometry.pictures.push(Picture {
                 depth: self.stack.len(),
                 corners: Corners::default(),
                 named: item.is_some(),
@@ -150,7 +233,7 @@ impl<R: BufRead> Driver<'_, R> {
         let Some(mut item) = item else {
             return Ok(());
         };
-        if let Some(picture) = self.geometry.picture.as_mut() {
+        if let Some(picture) = self.geometry.pictures.last_mut() {
             picture.named = true;
             let corners = std::mem::take(&mut picture.corners);
             item.bbox = self.finish_box(&corners);
@@ -159,7 +242,7 @@ impl<R: BufRead> Driver<'_, R> {
     }
 
     fn send_held_picture(&mut self) -> Result<(), ParseError> {
-        let Some(picture) = self.geometry.picture.as_mut() else {
+        let Some(picture) = self.geometry.pictures.last_mut() else {
             return Ok(());
         };
         let Some(mut item) = picture.held.take() else {
@@ -173,16 +256,19 @@ impl<R: BufRead> Driver<'_, R> {
     /// The end tag of the element at `depth`. A picture that names no image
     /// is still an item when it says where it is.
     pub(super) fn doclang_end(&mut self, depth: usize) -> Result<(), ParseError> {
+        if depth == 2 && self.geometry.in_head {
+            self.end_doclang_head()?;
+        }
         if self
             .geometry
-            .picture
-            .as_ref()
+            .pictures
+            .last()
             .is_none_or(|picture| picture.depth != depth)
         {
             return Ok(());
         }
         self.send_held_picture()?;
-        let Some(picture) = self.geometry.picture.take() else {
+        let Some(picture) = self.geometry.pictures.pop() else {
             return Ok(());
         };
         if picture.named {
@@ -208,25 +294,31 @@ impl<R: BufRead> Driver<'_, R> {
         self.send(pb::parse_xml_response::Event::TextItem(item))
     }
 
-    /// The box four corners make, whichever way round they were written.
-    /// Anything but four numbers makes none, and says so on the trailer.
+    /// The upright box around the corners, whichever way round they were
+    /// written. Anything but four or eight numbers makes none, and says so on
+    /// the trailer.
     pub(super) fn finish_box(&mut self, corners: &Corners) -> Option<pb::BoundingBox> {
         if corners.count == 0 {
             return None;
         }
-        if corners.count != 4 || corners.unreadable {
+        if !matches!(corners.count, 4 | 8) || corners.unreadable {
             self.warn(
                 pb::WarningCode::MalformedValue,
-                "the location elements of an item were not four numbers, so it has no box",
+                "the location elements of an item were not four or eight numbers, so it has no box",
             );
             return None;
         }
-        let [left, top, right, bottom] = corners.values;
+        let axis = |first: usize| {
+            corners.values[first..corners.count]
+                .iter()
+                .step_by(2)
+                .copied()
+        };
         Some(pb::BoundingBox {
-            left: left.min(right),
-            top: top.min(bottom),
-            right: left.max(right),
-            bottom: top.max(bottom),
+            left: axis(0).fold(f64::INFINITY, f64::min),
+            top: axis(1).fold(f64::INFINITY, f64::min),
+            right: axis(0).fold(f64::NEG_INFINITY, f64::max),
+            bottom: axis(1).fold(f64::NEG_INFINITY, f64::max),
         })
     }
 
@@ -241,8 +333,8 @@ impl<R: BufRead> Driver<'_, R> {
     }
 
     /// Send the current page's event unless it is out already. The first page
-    /// waits for the first thing on it, because the head of the document,
-    /// which states the grid, comes before that.
+    /// waits for the first thing on it and for the head of the document, which
+    /// states the grid, and what the head had to send follows it.
     pub(super) fn announce_doclang_page(&mut self) -> Result<(), ParseError> {
         let Some(page_no) = self.geometry.page else {
             return Ok(());
@@ -260,12 +352,17 @@ impl<R: BufRead> Driver<'_, R> {
             unit: GRID_UNIT.to_owned(),
             member: None,
             source: Some(self.source.clone()),
-        }))
+        }))?;
+        for event in std::mem::take(&mut self.geometry.held) {
+            self.send(event)?;
+        }
+        Ok(())
     }
 }
 
 /// Add one `location` to the corners, in steps of the document's grid. One
-/// that names a `resolution` of its own is counted on that.
+/// that names a `resolution` of its own is counted on that. A value may lie
+/// outside the page.
 fn read_corner(corners: &mut Corners, attrs: &Attrs, grid: (f64, f64)) {
     let index = corners.count;
     corners.count += 1;
@@ -274,7 +371,7 @@ fn read_corner(corners: &mut Corners, attrs: &Attrs, grid: (f64, f64)) {
     };
     let value = attrs
         .get("value")
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .and_then(|raw| raw.trim().parse::<i32>().ok())
         .map(f64::from);
     let scale = if attrs.get("resolution").is_some() {
         let axis = if index.is_multiple_of(2) {
