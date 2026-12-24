@@ -680,6 +680,93 @@ async fn the_callers_deadline_ends_a_parse_waiting_for_a_client_that_does_not_re
     assert!(seen.iter().all(|event| kind(event) != "status"));
 }
 
+/// A call past its deadline holds no slot, so nothing would limit how many of
+/// them keep their events: they go with the deadline.
+#[tokio::test]
+async fn calls_past_their_deadline_keep_no_events() {
+    const SLOTS: usize = 2;
+    const CALLS: usize = 6;
+
+    // The first document's events fit the queue, so its parse ends before
+    // the deadline and only the events are left. The second's do not. Both are
+    // more than the transport takes for a client that does not read.
+    for paragraphs in [30_000, 60_000] {
+        let service = grpc_xml::service::XmlGrpc::new().with_max_concurrent_parses(SLOTS);
+        let metrics = service.metrics();
+        let waiting = || {
+            metrics
+                .event_bytes_waiting
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let client = common::client_with(service).await;
+        let document = big_jats(paragraphs);
+        let mut unread = Vec::new();
+        let mut held = 0;
+        let started = Instant::now();
+        while unread.len() < CALLS {
+            assert!(started.elapsed() < Duration::from_secs(60), "calls end");
+            let requests = common::frames(&document, options(), 256 * 1024);
+            let mut request = tonic::Request::new(tokio_stream::iter(requests));
+            request.set_timeout(Duration::from_secs(3));
+            match client.clone().parse_xml(request).await {
+                Ok(response) => unread.push(response.into_inner()),
+                Err(status) if status.code() == tonic::Code::ResourceExhausted => {
+                    held = held.max(waiting());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(status) => panic!("{status}"),
+            }
+        }
+        while waiting() > 0 {
+            held = held.max(waiting());
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{} bytes of events wait for clients whose deadline has passed",
+                waiting()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(held > 0, "events waited");
+        // The clients still have their streams, and each says why it ended.
+        for mut events in unread {
+            let (seen, ended) = drain(&mut events).await;
+            let ended = ended.expect_err("the stream says why it ended");
+            assert_eq!(ended.code(), tonic::Code::DeadlineExceeded, "{ended}");
+            assert!(seen.iter().all(|event| kind(event) != "status"));
+        }
+    }
+}
+
+/// Reading slowly is not the same as not reading: a client that takes an
+/// event now and then gets every one, though the parse ended long before.
+#[tokio::test]
+async fn a_slow_client_gets_every_event_of_a_finished_parse() {
+    let stall = Duration::from_secs(2);
+    let client =
+        common::client_with(grpc_xml::service::XmlGrpc::new().with_consumer_stall(stall)).await;
+    let requests = common::frames(&big_jats(12_000), options(), 256 * 1024);
+    let mut events = client
+        .clone()
+        .parse_xml(tokio_stream::iter(requests))
+        .await
+        .expect("open stream")
+        .into_inner();
+    let started = Instant::now();
+    let mut seen = Vec::new();
+    while let Some(event) = events.message().await.expect("the parse succeeds") {
+        seen.push(event);
+        if seen.len().is_multiple_of(1_000) {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    }
+    assert!(
+        started.elapsed() > 2 * stall,
+        "slower than the stall window"
+    );
+    assert_eq!(kind(seen.last().expect("events")), "status");
+    assert_eq!(text_items(&seen).len(), 12_000 + 3);
+}
+
 #[tokio::test]
 async fn service_info_reports_both_queue_bounds() {
     let service = grpc_xml::service::XmlGrpc::new().with_event_queue_bytes(16 * 1024);

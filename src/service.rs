@@ -19,19 +19,12 @@
 //! "diskless" means in practice: there is no spill path because there is
 //! nothing large enough to want one.
 
-use std::collections::VecDeque;
-use std::future::Future as _;
 use std::io::{self, Read};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use prost::Message as _;
 use tokio::sync::{Semaphore, mpsc};
-use tokio::time::Sleep;
-use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::inbound::{
@@ -39,11 +32,14 @@ use crate::inbound::{
     within_limit,
 };
 use crate::metrics::Metrics;
+use crate::outbound::{Delivery, EventQueue};
 use crate::parse::{self, CAP_MARKER, InputStats, ParseConfig, ParseError};
 use crate::proto::v1 as pb;
 use crate::proto::v1::xml_parse_service_server::{XmlParseService, XmlParseServiceServer};
 use crate::sniff::Dialect;
 use crate::{PARSER, VERSION};
+
+pub use crate::outbound::ParseStream;
 
 /// Default document byte cap when a request asks for 0: 256 MiB.
 pub const DEFAULT_MAX_DOCUMENT_MIB: u32 = 256;
@@ -65,12 +61,13 @@ pub const DEFAULT_MAX_CONCURRENT_PARSES: usize = 64;
 /// A bound in bytes holds the events of a typical document whole while
 /// still capping what one parse can make the server hold for a client that
 /// is not reading: 64 parses at 4 MiB each is 256 MiB of encoded events.
-/// Decoded they take more, and those of a call that ended at its deadline
-/// stay until the client reads them or leaves.
+/// Decoded they take more. Those of a parse that has ended wait without a
+/// slot, until the caller's deadline or the stall window passes.
 pub const DEFAULT_EVENT_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default for how long the parser waits on a client that is not draining
-/// before the parse is abandoned.
+/// before the parse is abandoned, and how long the events of a parse that
+/// has ended wait for a client that takes none.
 ///
 /// Without it a client that opens streams and never reads them pins one
 /// blocking thread each, and enough of those take the whole pool. A consumer
@@ -271,22 +268,18 @@ impl XmlParseService for XmlGrpc {
         self.metrics.parses_started.fetch_add(1, Ordering::Relaxed);
 
         let (chunk_tx, chunk_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let queue = EventQueue {
-            tx: event_tx,
-            bytes: Arc::new(Semaphore::new(timeouts.event_queue_bytes)),
-            capacity: timeouts.event_queue_bytes,
-            stall: timeouts.consumer_stall,
+        let queue = EventQueue::new(
+            timeouts.event_queue_bytes,
+            timeouts.consumer_stall,
             deadline,
-        };
-        let stream = ParseStream::new(event_rx, Arc::clone(&queue.bytes), stats.clone());
-        let forward_tx = queue.tx.clone();
-        let panic_tx = queue.tx.clone();
+            Arc::clone(&self.metrics),
+        );
+        let stream = queue.stream(stats.clone());
 
         forward_chunks(
             requests,
             chunk_tx,
-            forward_tx,
+            queue.clone(),
             timeouts.input_idle,
             deadline,
             limit,
@@ -295,28 +288,26 @@ impl XmlParseService for XmlGrpc {
         let metrics = Arc::clone(&self.metrics);
         let handle = tokio::runtime::Handle::current();
         tokio::spawn(async move {
+            let parsing = queue.clone();
             // The permit lives as long as the parse, not as long as this
             // async wrapper, so it is moved into the blocking closure.
             let joined = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                run_parse(&handle, chunk_rx, &queue, &config, &stats, &metrics);
+                run_parse(&handle, chunk_rx, &parsing, &config, &stats, &metrics);
             })
             .await;
-            match joined {
-                Ok(()) => {}
-                Err(e) if e.is_panic() => {
-                    // A panic in the parser is this server's fault, not the
-                    // document's, so it is INTERNAL and not INVALID_ARGUMENT.
-                    let _ = panic_tx.send(Queued::failure(Status::internal(
-                        "the XML parser task panicked",
-                    )));
-                }
-                Err(_) => {
-                    let _ = panic_tx.send(Queued::failure(Status::cancelled(
-                        "the XML parser task was cancelled",
-                    )));
-                }
-            }
+            queue.end(match joined {
+                // Only seen when the parse has not ended the call itself: a
+                // stream must not end as a bare OK.
+                Ok(()) => Status::internal("the parse ended without a ParseStatus trailer"),
+                // A panic in the parser is this server's fault, not the
+                // document's, so it is INTERNAL and not INVALID_ARGUMENT.
+                Err(e) if e.is_panic() => Status::internal("the XML parser task panicked"),
+                Err(_) => Status::cancelled("the XML parser task was cancelled"),
+            });
+            // The slot is free. The events that wait for the client now are
+            // bounded in time alone.
+            queue.settle().await;
         });
 
         Ok(Response::new(stream))
@@ -396,17 +387,8 @@ fn run_parse(
             metrics.parses_failed.fetch_add(1, Ordering::Relaxed);
             // The client is still connected and has not read for the whole
             // stall window. Ending the stream without a status would close
-            // the call as OK with no trailer, so the reason goes on the
-            // queue, where it is not bounded and waits behind the events.
-            let message = format!(
-                "client stopped reading: no event taken for {} s with the {}-byte event \
-                 queue full; read the response while uploading",
-                queue.stall.as_secs(),
-                queue.capacity
-            );
-            let _ = queue
-                .tx
-                .send(Queued::failure(Status::deadline_exceeded(message)));
+            // the call as OK with no trailer.
+            queue.end(queue.stalled());
         }
         Err(ParseError::ConsumerGone) => {
             metrics.parses_failed.fetch_add(1, Ordering::Relaxed);
@@ -416,7 +398,7 @@ fn run_parse(
             if matches!(error, ParseError::TooLarge { .. }) {
                 metrics.parses_capped.fetch_add(1, Ordering::Relaxed);
             }
-            let _ = queue.tx.send(Queued::failure(status_for(&error)));
+            queue.end(status_for(&error));
         }
     }
 }
@@ -436,7 +418,7 @@ fn run_parse(
 fn forward_chunks(
     mut requests: Streaming<pb::ParseXmlRequest>,
     chunk_tx: mpsc::UnboundedSender<QueuedChunk>,
-    forward_tx: mpsc::UnboundedSender<Queued>,
+    events: EventQueue,
     input_idle: Duration,
     deadline: Option<Instant>,
     limit_bytes: u64,
@@ -457,14 +439,14 @@ fn forward_chunks(
                     break;
                 }
                 () = deadline_passed => {
-                    let _ = forward_tx.send(Queued::failure(Status::deadline_exceeded(
+                    events.end(Status::deadline_exceeded(
                         "the request deadline passed while the upload was in progress",
-                    )));
+                    ));
                     break;
                 }
             };
             let Ok(message) = message else {
-                let _ = forward_tx.send(Queued::failure(idle_status(input_idle)));
+                events.end(idle_status(input_idle));
                 break;
             };
             match message {
@@ -474,7 +456,7 @@ fn forward_chunks(
                             continue;
                         }
                         if let Err(refusal) = within_limit(&chunk) {
-                            let _ = forward_tx.send(Queued::failure(refusal));
+                            events.end(refusal);
                             break;
                         }
                         let queued = tokio::select! {
@@ -487,21 +469,21 @@ fn forward_chunks(
                         }
                     }
                     Some(pb::parse_xml_request::Payload::Options(_)) => {
-                        let _ = forward_tx.send(Queued::failure(Status::invalid_argument(
+                        events.end(Status::invalid_argument(
                             "`options` may only be set on the first request message",
-                        )));
+                        ));
                         break;
                     }
                     None => {
-                        let _ = forward_tx.send(Queued::failure(Status::invalid_argument(
+                        events.end(Status::invalid_argument(
                             "every ParseXml request message must set `options` or `chunk`",
-                        )));
+                        ));
                         break;
                     }
                 },
                 Ok(None) => break,
                 Err(transport) => {
-                    let _ = forward_tx.send(Queued::failure(request_error(transport)));
+                    events.end(request_error(transport));
                     break;
                 }
             }
@@ -567,209 +549,6 @@ fn parse_grpc_timeout(value: &str) -> Option<Duration> {
         "n" => Duration::from_nanos(amount),
         _ => return None,
     })
-}
-
-/// One item on the way to the client, with the queue bytes it holds.
-struct Queued {
-    cost: u32,
-    item: Result<pb::ParseXmlResponse, Status>,
-}
-
-impl Queued {
-    /// A status ending the stream. It holds no queue bytes, so it can always
-    /// be queued, behind whatever events are already waiting.
-    fn failure(status: Status) -> Self {
-        Self {
-            cost: 0,
-            item: Err(status),
-        }
-    }
-}
-
-/// The parse's end of the event queue.
-struct EventQueue {
-    tx: mpsc::UnboundedSender<Queued>,
-    /// Queue bytes not yet taken by a waiting event.
-    bytes: Arc<Semaphore>,
-    capacity: usize,
-    stall: Duration,
-    /// When the caller's deadline passes, if it stated one.
-    deadline: Option<Instant>,
-}
-
-/// What became of one event the parse tried to send.
-enum Delivery {
-    Sent,
-    /// The client is still connected and took nothing for the stall window.
-    Stalled,
-    /// The caller's deadline passed while the event waited.
-    DeadlineExceeded,
-    /// The client is gone.
-    Gone,
-}
-
-impl EventQueue {
-    /// Send one event to the client.
-    ///
-    /// The event waits for its encoded size in queue bytes, which is real
-    /// backpressure for a client that is merely slow, and the wait is bounded
-    /// by the stall window, which is an exit for one that has stopped reading
-    /// without closing the stream. The caller's deadline ends the wait too:
-    /// the stall window can be far longer than what is left of it. An event
-    /// larger than the whole queue waits for the queue to empty and then goes
-    /// alone.
-    fn deliver(&self, handle: &tokio::runtime::Handle, event: pb::ParseXmlResponse) -> Delivery {
-        let cost = u32::try_from(event.encoded_len().clamp(1, self.capacity)).unwrap_or(u32::MAX);
-        let permit = handle.block_on(async {
-            let stalls = tokio::time::Instant::now() + self.stall;
-            let (gives_up, refusal) = match self.deadline.map(tokio::time::Instant::from) {
-                Some(deadline) if deadline < stalls => (deadline, Delivery::DeadlineExceeded),
-                _ => (stalls, Delivery::Stalled),
-            };
-            tokio::time::timeout_at(gives_up, self.bytes.acquire_many(cost))
-                .await
-                .map_err(|_| refusal)
-        });
-        match permit {
-            Err(refusal) => refusal,
-            // The stream closes the semaphore when the client goes away.
-            Ok(Err(_)) => Delivery::Gone,
-            Ok(Ok(permit)) => {
-                permit.forget();
-                match self.tx.send(Queued {
-                    cost,
-                    item: Ok(event),
-                }) {
-                    Ok(()) => Delivery::Sent,
-                    Err(_) => Delivery::Gone,
-                }
-            }
-        }
-    }
-}
-
-/// Queued event bytes a batch gathers before the transport gets it. tonic
-/// packs the messages that are ready together into one HTTP/2 DATA frame, and
-/// h2 (0.4.18 and later) charges every DATA frame under 256 bytes against a
-/// per-connection budget that refills only as the application reads. A client
-/// that sends its document before it reads the responses would otherwise get
-/// one small frame per event and close the connection with GOAWAY
-/// `too_many_data_frames` after about a hundred of them.
-const BATCH_BYTES: usize = 256;
-
-/// The longest a small batch waits for more events, so a sparse stream still
-/// reaches the client while the upload continues.
-const BATCH_WAIT: Duration = Duration::from_millis(2);
-
-/// The response stream of one parse.
-///
-/// It returns each event's queue bytes as the transport takes the event, and
-/// it guarantees the call never ends as a bare OK: a stream that runs out
-/// before its `ParseStatus` trailer or an error status ends with an error
-/// status instead. Dropping it, which tonic does when the client cancels or
-/// disconnects, tells the parse to stop.
-///
-/// Events go out in batches of at least `BATCH_BYTES`, after `BATCH_WAIT`,
-/// or at once when the stream is ending, so the transport writes a few full
-/// DATA frames rather than one per event.
-pub struct ParseStream {
-    rx: mpsc::UnboundedReceiver<Queued>,
-    bytes: Arc<Semaphore>,
-    stats: InputStats,
-    finished: bool,
-    /// Events taken from the queue and not yet handed to the transport.
-    batch: VecDeque<Queued>,
-    /// The queue bytes held by `batch`.
-    batch_bytes: usize,
-    /// The batch holds the last event of the stream.
-    batch_final: bool,
-    /// The batch is going out: every event in it is handed over before the
-    /// stream gathers again.
-    releasing: bool,
-    /// Runs while a small batch waits for more events.
-    wait: Option<Pin<Box<Sleep>>>,
-}
-
-impl ParseStream {
-    fn new(rx: mpsc::UnboundedReceiver<Queued>, bytes: Arc<Semaphore>, stats: InputStats) -> Self {
-        Self {
-            rx,
-            bytes,
-            stats,
-            finished: false,
-            batch: VecDeque::new(),
-            batch_bytes: 0,
-            batch_final: false,
-            releasing: false,
-            wait: None,
-        }
-    }
-}
-
-impl Stream for ParseStream {
-    type Item = Result<pb::ParseXmlResponse, Status>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = &mut *self;
-        if this.finished {
-            return Poll::Ready(None);
-        }
-        while !this.batch_final {
-            match this.rx.poll_recv(cx) {
-                Poll::Pending => break,
-                Poll::Ready(Some(queued)) => {
-                    this.batch_final = match &queued.item {
-                        Err(_) => true,
-                        Ok(event) => {
-                            matches!(event.event, Some(pb::parse_xml_response::Event::Status(_)))
-                        }
-                    };
-                    this.batch_bytes += queued.cost as usize;
-                    this.batch.push_back(queued);
-                }
-                Poll::Ready(None) => {
-                    this.batch_final = true;
-                    this.batch.push_back(Queued::failure(Status::internal(
-                        "the parse ended without a ParseStatus trailer",
-                    )));
-                }
-            }
-        }
-        if this.batch.is_empty() {
-            return Poll::Pending;
-        }
-        if !this.releasing && !this.batch_final && this.batch_bytes < BATCH_BYTES {
-            let wait = this
-                .wait
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep(BATCH_WAIT)));
-            if wait.as_mut().poll(cx).is_pending() {
-                return Poll::Pending;
-            }
-        }
-        this.releasing = true;
-        this.wait = None;
-        let Some(Queued { cost, item }) = this.batch.pop_front() else {
-            return Poll::Pending;
-        };
-        this.batch_bytes -= cost as usize;
-        if cost > 0 {
-            this.bytes.add_permits(cost as usize);
-        }
-        if this.batch.is_empty() {
-            this.releasing = false;
-            this.finished = this.batch_final;
-        }
-        Poll::Ready(Some(item))
-    }
-}
-
-impl Drop for ParseStream {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.stats.cancel();
-        }
-        self.bytes.close();
-    }
 }
 
 /// The fleet's error taxonomy, in one place.

@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use crate::sniff::Dialect;
 
-/// Every counter the server keeps. All are monotonic and all are read
-/// without synchronization, so a printed line can be a few events stale.
+/// Every counter the server keeps. All are monotonic but
+/// `event_bytes_waiting`, which also goes down, and all are read without
+/// synchronization, so a printed line can be a few events stale.
 #[derive(Debug, Default)]
 pub struct Metrics {
     /// Parses admitted.
@@ -32,6 +33,8 @@ pub struct Metrics {
     pub bytes_in: AtomicU64,
     /// Events written to response streams, `ParseStatus` included.
     pub events_out: AtomicU64,
+    /// Encoded bytes of the events that wait for their clients right now.
+    pub event_bytes_waiting: AtomicU64,
     /// Successful parses per dialect, indexed by [`Dialect`] declaration
     /// order.
     pub by_dialect: [AtomicU64; 7],
@@ -68,7 +71,7 @@ impl Metrics {
         let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         format!(
             "grpc-xml metrics started={} ok={} failed={} refused={} capped={} bytes_in={} \
-             events_out={} jats={} uspto={} xbrl={} doclang={} dclx={} mets_gbs={} \
+             events_out={} event_bytes_waiting={} jats={} uspto={} xbrl={} doclang={} dclx={} mets_gbs={} \
              generic={}",
             get(&self.parses_started),
             get(&self.parses_ok),
@@ -77,6 +80,7 @@ impl Metrics {
             get(&self.parses_capped),
             get(&self.bytes_in),
             get(&self.events_out),
+            get(&self.event_bytes_waiting),
             get(&self.by_dialect[0]),
             get(&self.by_dialect[1]),
             get(&self.by_dialect[2]),
@@ -117,11 +121,13 @@ mod tests {
         let metrics = Metrics::new();
         metrics.parses_started.fetch_add(3, Ordering::Relaxed);
         metrics.record_success(Dialect::Xbrl, 1024, 7);
+        metrics.event_bytes_waiting.fetch_add(5, Ordering::Relaxed);
         let line = metrics.line();
         assert!(line.contains("started=3"), "{line}");
         assert!(line.contains("ok=1"), "{line}");
         assert!(line.contains("bytes_in=1024"), "{line}");
         assert!(line.contains("events_out=7"), "{line}");
+        assert!(line.contains("event_bytes_waiting=5"), "{line}");
         assert!(line.contains("xbrl=1"), "{line}");
         assert!(line.contains("jats=0"), "{line}");
     }

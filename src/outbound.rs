@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The events on their way from a parse to its client.
+//!
+//! The parse adds events, the transport takes them when the client has room
+//! for more, and [`EventQueue::settle`] throws away what a client no longer
+//! wants. Only the last can free the memory of a client that does not read:
+//! the transport does not poll the stream of such a client, so nothing the
+//! stream itself does would ever run.
+
+use std::collections::VecDeque;
+use std::future::Future as _;
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+use prost::Message as _;
+use tokio::sync::{Notify, Semaphore};
+use tokio::time::Sleep;
+use tokio_stream::Stream;
+use tonic::Status;
+
+use crate::metrics::Metrics;
+use crate::parse::InputStats;
+use crate::proto::v1 as pb;
+
+/// Queued event bytes a batch gathers before the transport gets it. tonic
+/// packs the messages that are ready together into one HTTP/2 DATA frame, and
+/// h2 (0.4.18 and later) charges every DATA frame under 256 bytes against a
+/// per-connection budget that refills only as the application reads. A client
+/// that sends its document before it reads the responses would otherwise get
+/// one small frame per event and close the connection with GOAWAY
+/// `too_many_data_frames` after about a hundred of them.
+const BATCH_BYTES: usize = 256;
+
+/// The longest a small batch waits for more events, so a sparse stream still
+/// reaches the client while the upload continues.
+const BATCH_WAIT: Duration = Duration::from_millis(2);
+
+/// One item on the way to the client, with the queue bytes it holds.
+struct Queued {
+    cost: u32,
+    item: Result<pb::ParseXmlResponse, Status>,
+}
+
+/// What the parse and the stream share.
+struct Waiting {
+    items: VecDeque<Queued>,
+    /// The queue bytes `items` hold.
+    held: usize,
+    /// The last item of the call was added: its `ParseStatus` or a status.
+    /// Nothing is added after it.
+    ended: bool,
+    /// When the client last took an event, or the call began.
+    taken: Instant,
+    /// Wakes the stream when there is something new to take.
+    stream: Option<Waker>,
+}
+
+/// The parse's end of the event queue. Its clones are the same queue.
+#[derive(Clone)]
+pub struct EventQueue {
+    waiting: Arc<Mutex<Waiting>>,
+    /// Queue bytes not yet taken by a waiting event. Closed once no event can
+    /// reach the client any more.
+    bytes: Arc<Semaphore>,
+    /// Told when the last item left the queue, or the client did.
+    settled: Arc<Notify>,
+    metrics: Arc<Metrics>,
+    pub capacity: usize,
+    pub stall: Duration,
+    /// When the caller's deadline passes, if it stated one.
+    deadline: Option<Instant>,
+}
+
+/// What became of one event the parse tried to send.
+pub enum Delivery {
+    Sent,
+    /// The client is still connected and took nothing for the stall window.
+    Stalled,
+    /// The caller's deadline passed while the event waited.
+    DeadlineExceeded,
+    /// The client is gone, or the call has already ended.
+    Gone,
+}
+
+impl EventQueue {
+    pub fn new(
+        capacity: usize,
+        stall: Duration,
+        deadline: Option<Instant>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self {
+            waiting: Arc::new(Mutex::new(Waiting {
+                items: VecDeque::new(),
+                held: 0,
+                ended: false,
+                taken: Instant::now(),
+                stream: None,
+            })),
+            bytes: Arc::new(Semaphore::new(capacity)),
+            settled: Arc::new(Notify::new()),
+            metrics,
+            capacity,
+            stall,
+            deadline,
+        }
+    }
+
+    /// The stream the transport takes the events from. There is one.
+    pub fn stream(&self, stats: InputStats) -> ParseStream {
+        ParseStream {
+            queue: self.clone(),
+            stats,
+            finished: false,
+            releasing: false,
+            wait: None,
+        }
+    }
+
+    /// The state is consistent between any two statements that hold the lock,
+    /// so a panic elsewhere in the holder does not spoil it.
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Send one event to the client.
+    ///
+    /// The event waits for its encoded size in queue bytes, which is real
+    /// backpressure for a client that is merely slow, and the wait is bounded
+    /// by the stall window, which is an exit for one that has stopped reading
+    /// without closing the stream. The caller's deadline ends the wait too:
+    /// the stall window can be far longer than what is left of it. An event
+    /// larger than the whole queue waits for the queue to empty and then goes
+    /// alone.
+    pub fn deliver(
+        &self,
+        handle: &tokio::runtime::Handle,
+        event: pb::ParseXmlResponse,
+    ) -> Delivery {
+        let cost = u32::try_from(event.encoded_len().clamp(1, self.capacity)).unwrap_or(u32::MAX);
+        let permit = handle.block_on(async {
+            let stalls = tokio::time::Instant::now() + self.stall;
+            let (gives_up, refusal) = match self.deadline.map(tokio::time::Instant::from) {
+                Some(deadline) if deadline < stalls => (deadline, Delivery::DeadlineExceeded),
+                _ => (stalls, Delivery::Stalled),
+            };
+            tokio::time::timeout_at(gives_up, self.bytes.acquire_many(cost))
+                .await
+                .map_err(|_| refusal)
+        });
+        match permit {
+            Err(refusal) => refusal,
+            Ok(Err(_)) => Delivery::Gone,
+            Ok(Ok(permit)) => {
+                permit.forget();
+                let last = matches!(event.event, Some(pb::parse_xml_response::Event::Status(_)));
+                if self.add(
+                    Queued {
+                        cost,
+                        item: Ok(event),
+                    },
+                    last,
+                ) {
+                    Delivery::Sent
+                } else {
+                    Delivery::Gone
+                }
+            }
+        }
+    }
+
+    /// End the call with a status, behind the events that wait. It holds no
+    /// queue bytes, so it never waits itself. The first end of a call counts:
+    /// this does nothing after another.
+    pub fn end(&self, status: Status) {
+        self.add(
+            Queued {
+                cost: 0,
+                item: Err(status),
+            },
+            true,
+        );
+    }
+
+    /// End the call with a status in place of the events that wait, which are
+    /// freed. A call that had failed already keeps the status that says why.
+    /// One whose parse had succeeded loses its trailer with its events, and
+    /// one whose client has taken everything is left alone.
+    fn abandon(&self, status: Status) {
+        let mut waiting = self.lock();
+        if waiting.ended && waiting.items.is_empty() {
+            return;
+        }
+        let mut dropped = std::mem::take(&mut waiting.items);
+        self.release(&mut waiting);
+        let last = match dropped.pop_back() {
+            Some(failed) if failed.item.is_err() => failed,
+            _ => Queued {
+                cost: 0,
+                item: Err(status),
+            },
+        };
+        waiting.items.push_back(last);
+        waiting.ended = true;
+        self.bytes.close();
+        let stream = waiting.stream.take();
+        // Freeing thousands of events takes a while; the stream need not wait
+        // for that.
+        drop(waiting);
+        drop(dropped);
+        if let Some(stream) = stream {
+            stream.wake();
+        }
+    }
+
+    /// Wait until the client has taken everything or left, and give up on one
+    /// that does neither: when the caller's deadline passes, or when nothing
+    /// was taken for the stall window. The parse has ended by now and its slot
+    /// is free, so nothing else bounds how long its events stay. The window
+    /// starts now at the earliest: a client may upload everything before it
+    /// reads, and that can take longer than the window.
+    pub async fn settle(&self) {
+        let ended = Instant::now();
+        loop {
+            // Registered before the look at the queue, so that what happens
+            // between the two is not missed.
+            let settled = self.settled.notified();
+            let stalls = {
+                let waiting = self.lock();
+                if waiting.items.is_empty() {
+                    return;
+                }
+                waiting.taken.max(ended) + self.stall
+            };
+            let gives_up = self
+                .deadline
+                .map_or(stalls, |deadline| deadline.min(stalls));
+            if gives_up <= Instant::now() {
+                self.abandon(if gives_up == stalls {
+                    self.stalled()
+                } else {
+                    Status::deadline_exceeded(
+                        "the request deadline passed while events waited for the client to read",
+                    )
+                });
+                return;
+            }
+            tokio::select! {
+                () = settled => {}
+                () = tokio::time::sleep_until(gives_up.into()) => {}
+            }
+        }
+    }
+
+    /// The status for a client that took nothing for the stall window.
+    pub fn stalled(&self) -> Status {
+        Status::deadline_exceeded(format!(
+            "client stopped reading: no event taken for {} s while events waited in the \
+             {}-byte event queue; read the response while uploading",
+            self.stall.as_secs(),
+            self.capacity
+        ))
+    }
+
+    /// Add an item, unless the call has ended.
+    fn add(&self, queued: Queued, last: bool) -> bool {
+        let mut waiting = self.lock();
+        if waiting.ended {
+            return false;
+        }
+        waiting.ended = last;
+        waiting.held += queued.cost as usize;
+        self.metrics
+            .event_bytes_waiting
+            .fetch_add(u64::from(queued.cost), Ordering::Relaxed);
+        waiting.items.push_back(queued);
+        let stream = waiting.stream.take();
+        drop(waiting);
+        if let Some(stream) = stream {
+            stream.wake();
+        }
+        true
+    }
+
+    /// Count the bytes of every waiting item as gone.
+    fn release(&self, waiting: &mut Waiting) {
+        self.metrics
+            .event_bytes_waiting
+            .fetch_sub(waiting.held as u64, Ordering::Relaxed);
+        waiting.held = 0;
+    }
+}
+
+/// The response stream of one parse.
+///
+/// It returns each event's queue bytes as the transport takes the event, and
+/// ends after the `ParseStatus` trailer or the error status the call ended
+/// with. Dropping it, which tonic does when the client cancels or
+/// disconnects, tells the parse to stop.
+///
+/// Events go out in batches of at least `BATCH_BYTES`, after `BATCH_WAIT`,
+/// or at once when the stream is ending, so the transport writes a few full
+/// DATA frames rather than one per event.
+pub struct ParseStream {
+    queue: EventQueue,
+    stats: InputStats,
+    finished: bool,
+    /// A batch is going out: every event waiting is handed over before the
+    /// stream gathers again.
+    releasing: bool,
+    /// Runs while a small batch waits for more events.
+    wait: Option<Pin<Box<Sleep>>>,
+}
+
+impl Stream for ParseStream {
+    type Item = Result<pb::ParseXmlResponse, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        if this.finished {
+            return Poll::Ready(None);
+        }
+        let mut waiting = this.queue.lock();
+        if waiting.items.is_empty() {
+            waiting.stream = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        if !this.releasing && !waiting.ended && waiting.held < BATCH_BYTES {
+            let wait = this
+                .wait
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(BATCH_WAIT)));
+            if wait.as_mut().poll(cx).is_pending() {
+                waiting.stream = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+        }
+        this.releasing = true;
+        this.wait = None;
+        let Some(Queued { cost, item }) = waiting.items.pop_front() else {
+            return Poll::Pending;
+        };
+        waiting.held -= cost as usize;
+        waiting.taken = Instant::now();
+        this.queue
+            .metrics
+            .event_bytes_waiting
+            .fetch_sub(u64::from(cost), Ordering::Relaxed);
+        if cost > 0 {
+            this.queue.bytes.add_permits(cost as usize);
+        }
+        if waiting.items.is_empty() {
+            this.releasing = false;
+            this.finished = waiting.ended;
+        }
+        drop(waiting);
+        if this.finished {
+            this.queue.settled.notify_waiters();
+        }
+        Poll::Ready(Some(item))
+    }
+}
+
+impl Drop for ParseStream {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.stats.cancel();
+        }
+        self.queue.bytes.close();
+        let mut waiting = self.queue.lock();
+        let dropped = std::mem::take(&mut waiting.items);
+        self.queue.release(&mut waiting);
+        waiting.ended = true;
+        drop(waiting);
+        drop(dropped);
+        self.queue.settled.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_stream::StreamExt as _;
+    use tonic::Code;
+
+    const STALL: Duration = Duration::from_secs(30);
+
+    fn text(length: usize) -> pb::ParseXmlResponse {
+        pb::ParseXmlResponse {
+            event: Some(pb::parse_xml_response::Event::TextItem(pb::TextItem {
+                text: "x".repeat(length),
+                ..pb::TextItem::default()
+            })),
+        }
+    }
+
+    fn trailer() -> pb::ParseXmlResponse {
+        pb::ParseXmlResponse {
+            event: Some(pb::parse_xml_response::Event::Status(
+                pb::ParseStatus::default(),
+            )),
+        }
+    }
+
+    /// Delivers from a thread that may block, as the parse does.
+    async fn deliver(queue: &EventQueue, event: pb::ParseXmlResponse) -> Delivery {
+        let queue = queue.clone();
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || queue.deliver(&handle, event))
+            .await
+            .expect("deliver")
+    }
+
+    fn queue(stall: Duration, deadline: Option<Duration>) -> (EventQueue, ParseStream) {
+        let queue = EventQueue::new(
+            64 * 1024,
+            stall,
+            deadline.map(|after| Instant::now() + after),
+            Metrics::new(),
+        );
+        let stream = queue.stream(InputStats::with_limit(1));
+        (queue, stream)
+    }
+
+    fn held(queue: &EventQueue) -> u64 {
+        queue.metrics.event_bytes_waiting.load(Ordering::Relaxed)
+    }
+
+    async fn ending(stream: &mut ParseStream) -> (usize, Option<Status>) {
+        let mut events = 0;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(_) => events += 1,
+                Err(status) => {
+                    assert!(stream.next().await.is_none(), "the status is the end");
+                    return (events, Some(status));
+                }
+            }
+        }
+        (events, None)
+    }
+
+    #[tokio::test]
+    async fn events_of_a_finished_parse_are_freed_when_the_deadline_passes() {
+        let (queue, mut stream) = queue(STALL, Some(Duration::from_millis(200)));
+        for _ in 0..10 {
+            assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
+        }
+        assert!(matches!(deliver(&queue, trailer()).await, Delivery::Sent));
+        assert!(held(&queue) > 10_000);
+        queue.settle().await;
+        assert_eq!(held(&queue), 0);
+        let (events, status) = ending(&mut stream).await;
+        assert_eq!(events, 0, "a parse whose events are gone has no trailer");
+        assert_eq!(status.expect("a status").code(), Code::DeadlineExceeded);
+    }
+
+    #[tokio::test]
+    async fn events_of_a_finished_parse_are_freed_after_the_stall_window() {
+        let (queue, mut stream) = queue(Duration::from_millis(400), None);
+        for _ in 0..4 {
+            assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
+        }
+        queue.end(Status::invalid_argument("malformed"));
+        let settling = queue.clone();
+        let settling = tokio::spawn(async move { settling.settle().await });
+        // Taking one starts the window again.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(stream.next().await.expect("an event").is_ok());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(held(&queue) > 3000, "the client is slow, not gone");
+        settling.await.expect("settle");
+        assert_eq!(held(&queue), 0);
+        let (events, status) = ending(&mut stream).await;
+        assert_eq!(events, 0);
+        assert_eq!(
+            status.expect("a status").code(),
+            Code::InvalidArgument,
+            "why the parse failed outlives its events"
+        );
+    }
+
+    /// A client may upload everything before it reads, and a parse may find
+    /// nothing to send for a long time. Neither counts against the client.
+    #[tokio::test]
+    async fn the_stall_window_of_a_finished_parse_starts_when_it_ends() {
+        let stall = Duration::from_millis(400);
+        let (queue, mut stream) = queue(stall, None);
+        assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
+        tokio::time::sleep(2 * stall).await;
+        assert!(matches!(deliver(&queue, trailer()).await, Delivery::Sent));
+        let settling = queue.clone();
+        let settling = tokio::spawn(async move { settling.settle().await });
+        tokio::time::sleep(stall / 4).await;
+        let (events, status) = ending(&mut stream).await;
+        assert_eq!((events, status.is_none()), (2, true));
+        settling.await.expect("settle");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_takes_everything_or_leaves_ends_the_wait() {
+        let (queue, mut stream) = queue(STALL, None);
+        assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
+        assert!(matches!(deliver(&queue, trailer()).await, Delivery::Sent));
+        let settling = queue.clone();
+        let settling = tokio::spawn(async move { settling.settle().await });
+        let (events, status) = ending(&mut stream).await;
+        assert_eq!((events, status.is_none()), (2, true));
+        settling.await.expect("settle");
+        queue.abandon(Status::internal("too late to matter"));
+        assert_eq!(held(&queue), 0);
+
+        let (queue, stream) = self::queue(STALL, None);
+        assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
+        let settling = queue.clone();
+        let settling = tokio::spawn(async move { settling.settle().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(5), settling)
+            .await
+            .expect("the wait ends with the client")
+            .expect("settle");
+        assert_eq!(held(&queue), 0);
+        assert!(matches!(deliver(&queue, text(1)).await, Delivery::Gone));
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_call_takes_no_more_events_and_wakes_its_stream() {
+        let (queue, mut stream) = queue(STALL, None);
+        let reading = tokio::spawn(async move { ending(&mut stream).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        queue.abandon(Status::deadline_exceeded("gone"));
+        let (events, status) = tokio::time::timeout(Duration::from_secs(5), reading)
+            .await
+            .expect("the waiting stream is woken")
+            .expect("read");
+        assert_eq!((events, status.expect("a status").message()), (0, "gone"));
+        assert!(matches!(deliver(&queue, text(1)).await, Delivery::Gone));
+        assert_eq!(held(&queue), 0);
+    }
+
+    #[tokio::test]
+    async fn the_first_end_of_a_call_counts() {
+        let (queue, mut stream) = queue(STALL, None);
+        assert!(matches!(deliver(&queue, text(1)).await, Delivery::Sent));
+        queue.end(Status::invalid_argument("first"));
+        queue.end(Status::internal("second"));
+        let (events, status) = ending(&mut stream).await;
+        assert_eq!((events, status.expect("a status").message()), (1, "first"));
+    }
+}
