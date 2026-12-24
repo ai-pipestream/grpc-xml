@@ -512,10 +512,9 @@ message WordBox {
 
 // Page announces one page of an archive dialect, before the items on it.
 //
-// The archive dialects have pages, and so does a DocLang document that states
-// a `page_break` or a `location`. Any other single XML document has none, and
-// this event is not sent for one. It carries no stream index, because the
-// index series counts content items and a page is a container.
+// The archive dialects have pages, and so does a DocLang document with a
+// `page_break` or a `location`. It carries no stream index, because the index
+// series counts content items and a page is a container.
 message Page {
   // Page number, 1-based. For a Google Books export this is the manifest
   // `ORDER` attribute, which is why it is the source's number rather than a
@@ -528,11 +527,8 @@ message Page {
   // Page height in `unit`.
   optional double height = 3;
 
-  // Unit the page's extent and every box on it is measured in. `px` for
-  // hOCR, which counts image pixels. `grid` for DocLang, which divides the
-  // width and the height of a page into steps, 512 each unless the document
-  // says otherwise, and does not state its real size; `px` again for a page
-  // of a DocLang archive whose image was read.
+  // Unit of the page's extent and of every box on it: `px`, or `grid` for a
+  // DocLang page of unknown size, whose extent is a number of grid steps.
   string unit = 4;
 
   // Archive member the page was read from, for tracing a box back to the
@@ -598,8 +594,7 @@ message TextItem {
 
   // The item's text: descendant character data concatenated in document
   // order, with inline markup flattened away and runs of whitespace
-  // collapsed. Never empty, except for a DocLang picture that states where it
-  // is and names no image.
+  // collapsed. Empty only for a DocLang picture with a box and no image.
   string text = 4;
 
   // Heading depth for `XML_ITEM_LABEL_SECTION_HEADER`, starting at 1.
@@ -632,14 +627,12 @@ message TextItem {
   repeated InlineSpan spans = 11;
 
   // Where the item sits on its page, in the coordinates the preceding
-  // `Page` event names. Set only by the dialects that have real
-  // coordinates: the hOCR pages of a Google Books export, and DocLang items
-  // that open with four `location` elements. Any other XML document has no
-  // geometry and claims none.
+  // `Page` event names. Set only where the source has real coordinates: the
+  // hOCR pages of a Google Books export, and DocLang items that open with
+  // four `location` elements.
   optional BoundingBox bbox = 12;
 
-  // Page the item is on, matching a `Page.page_no`. Set with `bbox`, and
-  // without one for the other items of a document that has pages.
+  // Page the item is on, matching a `Page.page_no`. Always set with `bbox`.
   optional uint32 page_no = 13;
 
   // Qualified name of the source element that produced the item, as written
