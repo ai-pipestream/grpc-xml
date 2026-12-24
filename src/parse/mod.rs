@@ -32,6 +32,7 @@ use crate::document_fold::DocumentFold;
 use crate::proto::v1 as pb;
 use crate::sniff::{self, Dialect};
 
+mod doclang;
 mod driver;
 mod encoding;
 mod island;
@@ -44,6 +45,7 @@ mod xbrl;
 pub(crate) use driver::{namespace_bindings, root_attributes, schema_locations};
 pub(crate) use encoding::decoding_reader;
 
+use doclang::{Corners, Geometry};
 use island::Island;
 use repair::{RepairReader, RepairTally};
 use table::Table;
@@ -483,7 +485,7 @@ fn drive<R: BufRead>(
         contexts: HashMap::new(),
         units: HashMap::new(),
         repairs,
-        doclang_page: paged.then_some(1),
+        geometry: Geometry::new(paged),
     };
     driver.run()
 }
@@ -577,6 +579,8 @@ struct Capture {
     /// True once any part of `text` has come from a CDATA section.
     from_cdata: bool,
     attributes: Vec<pb::Attribute>,
+    /// The box a `DocLang` item states at its head.
+    corners: Corners,
     /// Inline runs recognized inside this capture, in the order they opened.
     spans: Vec<SpanBuild>,
     /// The runs of the text it started with (see [`jats::Lead`]).
@@ -642,6 +646,7 @@ struct PendingCaption {
     byte_start: u64,
     byte_end: u64,
     from_cdata: bool,
+    bbox: Option<pb::BoundingBox>,
     spans: Vec<pb::InlineSpan>,
     /// Stack length of the wrapper element; an unconsumed caption is emitted
     /// on its own when that wrapper closes.
@@ -758,8 +763,8 @@ struct Driver<'a, R: BufRead> {
     units: HashMap<String, pb::XbrlUnit>,
     /// Repairs made to the input, when the caller opted in to them.
     repairs: Option<RepairTally>,
-    /// Current 1-based page in a paged `DocLang` / `.dclx` parse.
-    doclang_page: Option<u32>,
+    /// Pages and boxes of a `DocLang` / `.dclx` parse.
+    geometry: Geometry,
 }
 
 /// Marker an `io::Error` carries when the byte cap tripped.

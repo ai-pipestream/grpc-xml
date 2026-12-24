@@ -708,7 +708,7 @@ fn uspto(ctx: &ElementCtx<'_>) -> Action {
 /// The reference serializer's element names (`text`, `heading`, `footnote`,
 /// `page_header`, `page_footer`) are among the label-named ones. Its
 /// head tags inside an item (`location`, `layer`) carry no text, so a capture
-/// passes over them; the boxes they state are not read.
+/// passes over them; the driver reads the boxes (`parse/doclang.rs`).
 fn doclang(ctx: &ElementCtx<'_>) -> Action {
     if let Some(raw) = ctx.attrs.get("label")
         && let Some(label) = label_from_raw(raw)

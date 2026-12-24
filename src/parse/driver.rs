@@ -13,7 +13,7 @@ use quick_xml::events::{BytesText, Event};
 use quick_xml::name::ResolveResult;
 
 use super::{
-    Capture, CaptureKind, Frame, ListPlacement, MAX_DEPTH, MAX_INLINE_SPANS,
+    Capture, CaptureKind, Corners, Frame, ListPlacement, MAX_DEPTH, MAX_INLINE_SPANS,
     MAX_OPEN_ELEMENTS_SHOWN, OwnText, ParseError, PendingCaption, PendingFigure, SpanBuild, Step,
     attribute_value, collapse, collapse_positions, collapsed_range, convert_error,
     resolve_reference,
@@ -140,9 +140,6 @@ impl<R: BufRead> Driver<'_, R> {
                         language: attrs.get("lang").map(str::to_owned),
                     };
                     self.send(pb::parse_xml_response::Event::Info(info))?;
-                    if self.doclang_page == Some(1) {
-                        self.emit_doclang_page(1)?;
-                    }
                     return Ok(());
                 }
             }
@@ -262,6 +259,9 @@ impl<R: BufRead> Driver<'_, R> {
             self.push_frame(local, qname);
             return Ok(());
         }
+        if self.is_doclang() {
+            self.doclang_start(local, attrs)?;
+        }
         // A capture flattens everything under it into one string. Structural
         // rules still do not fire inside one — a paragraph does not sprout a
         // nested paragraph — but the inline vocabulary does, so emphasis,
@@ -360,14 +360,7 @@ impl<R: BufRead> Driver<'_, R> {
                 self.begin_table(attrs)?;
             }
             Action::PageBreak => {
-                self.flush_pending_caption()?;
-                let next = if let Some(current) = self.doclang_page {
-                    current.saturating_add(1)
-                } else {
-                    self.emit_doclang_page(1)?;
-                    2
-                };
-                self.emit_doclang_page(next)?;
+                self.next_doclang_page()?;
                 self.skip_subtree(local, qname)?;
             }
             Action::Caption => {
@@ -412,7 +405,7 @@ impl<R: BufRead> Driver<'_, R> {
         spec: &dialect::AttrText,
     ) -> Result<(), ParseError> {
         self.push_frame(local, qname);
-        if self.dialect == Dialect::Doclang && spec.label == pb::XmlItemLabel::Picture {
+        if self.is_doclang() && spec.label == pb::XmlItemLabel::Picture {
             // A DocLang caption precedes its float; no table follows
             // to take it, so it is emitted now, ahead of the picture,
             // rather than when the enclosing element closes.
@@ -423,6 +416,9 @@ impl<R: BufRead> Driver<'_, R> {
             (!text.is_empty())
                 .then(|| self.text_item(spec.label, &spec.role, text, namespace, qname, attrs))
         });
+        if self.is_doclang() {
+            return self.doclang_picture(local, (namespace, qname, attrs), item);
+        }
         // A picture inside a JATS `fig` waits for `</fig>` so
         // `alt-text` that follows the graphic can still land on it.
         let held = spec.label == pb::XmlItemLabel::Picture
@@ -479,6 +475,7 @@ impl<R: BufRead> Driver<'_, R> {
             self.stack.pop();
             return Ok(self.stack.is_empty());
         }
+        self.doclang_end(depth)?;
         if self
             .figures
             .last()
@@ -755,6 +752,7 @@ impl<R: BufRead> Driver<'_, R> {
             byte_start: self.event_start,
             from_cdata: false,
             attributes: self.reportable_attributes(attrs),
+            corners: Corners::default(),
             spans: Vec::new(),
             list,
             kind,
@@ -892,6 +890,7 @@ impl<R: BufRead> Driver<'_, R> {
         // The end tag has just been read, so the reader's position is one
         // past the last byte of the element.
         let byte_end = self.xml.buffer_position();
+        let bbox = self.finish_box(&capture.corners);
         if capture.kind == CaptureKind::AltText {
             self.record_alt_text(&text);
             return Ok(());
@@ -911,6 +910,7 @@ impl<R: BufRead> Driver<'_, R> {
                 byte_start: capture.byte_start,
                 byte_end,
                 from_cdata: capture.from_cdata,
+                bbox,
                 spans,
                 wrapper_depth: capture.depth.saturating_sub(1),
             });
@@ -927,9 +927,7 @@ impl<R: BufRead> Driver<'_, R> {
             element_id: capture.element_id,
             attributes: capture.attributes,
             source: Some(self.source.clone()),
-            // A single XML document has no pages and no boxes; the archive
-            // driver is the only one in this service with geometry to state.
-            bbox: None,
+            bbox,
             page_no: None,
             spans,
             element_name: capture.element_name,
@@ -971,9 +969,7 @@ impl<R: BufRead> Driver<'_, R> {
             element_id: pending.element_id,
             attributes: Vec::new(),
             source: Some(self.source.clone()),
-            // A single XML document has no pages and no boxes; the archive
-            // driver is the only one in this service with geometry to state.
-            bbox: None,
+            bbox: pending.bbox,
             page_no: None,
             spans: pending.spans,
             element_name: pending.element_name,
@@ -1284,27 +1280,17 @@ impl<R: BufRead> Driver<'_, R> {
         super::record_warning(&mut self.warnings, code, message);
     }
 
-    pub(super) fn emit_doclang_page(&mut self, page_no: u32) -> Result<(), ParseError> {
-        self.doclang_page = Some(page_no);
-        self.counts.pages += 1;
-        self.send(pb::parse_xml_response::Event::Page(pb::Page {
-            page_no,
-            width: None,
-            height: None,
-            unit: String::new(),
-            member: None,
-            source: Some(self.source.clone()),
-        }))
-    }
-
     pub(super) fn send(
         &mut self,
         mut event: pb::parse_xml_response::Event,
     ) -> Result<(), ParseError> {
+        if !matches!(event, pb::parse_xml_response::Event::Info(_)) {
+            self.announce_doclang_page()?;
+        }
         if let pb::parse_xml_response::Event::TextItem(item) = &mut event
             && item.page_no.is_none()
         {
-            item.page_no = self.doclang_page;
+            item.page_no = self.geometry.page();
         }
         if (self.emit)(pb::ParseXmlResponse { event: Some(event) }) {
             Ok(())
@@ -1314,6 +1300,7 @@ impl<R: BufRead> Driver<'_, R> {
     }
 
     pub(super) fn emit_status(&mut self) -> Result<(), ParseError> {
+        self.announce_doclang_page()?;
         if let Some(repaired) = self.repairs.as_ref().map(super::RepairTally::count)
             && repaired > 0
         {

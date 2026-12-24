@@ -145,16 +145,32 @@ pub(super) fn parse<R: BufRead>(
         ..config.clone()
     };
     let mut fold = config.emit_document.then(DocumentFold::new);
+    // Pixels per grid step on the page being read, once its image states how
+    // large it is: the page is then measured in pixels, and so are its boxes.
+    let mut scale: Option<(f64, f64)> = None;
     let mut wrapped_emit = |mut event: pb::ParseXmlResponse| {
         if let Some(pb::parse_xml_response::Event::Page(page)) = event.event.as_mut() {
             if let Some(member) = images.page_members.get(&page.page_no) {
                 page.member = Some(member.clone());
             }
-            if let Some(dims) = images.pages.get(&page.page_no).and_then(|s| s.dimensions) {
+            let dimensions = images.pages.get(&page.page_no).and_then(|s| s.dimensions);
+            scale = dimensions
+                .zip(page.width.zip(page.height))
+                .map(|(image, grid)| (image.0 / grid.0, image.1 / grid.1));
+            if let Some(dims) = dimensions {
                 page.width = Some(dims.0);
                 page.height = Some(dims.1);
                 "px".clone_into(&mut page.unit);
             }
+        }
+        if let (Some((x, y)), Some(pb::parse_xml_response::Event::TextItem(item))) =
+            (scale, event.event.as_mut())
+            && let Some(bbox) = item.bbox.as_mut()
+        {
+            bbox.left *= x;
+            bbox.right *= x;
+            bbox.top *= y;
+            bbox.bottom *= y;
         }
         if let Some(fold) = fold.as_mut() {
             fold.consume(&event);
