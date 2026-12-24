@@ -62,12 +62,13 @@ pub const DEFAULT_MAX_CONCURRENT_PARSES: usize = 64;
 /// still capping what one parse can make the server hold for a client that
 /// is not reading: 64 parses at 4 MiB each is 256 MiB of encoded events.
 /// Decoded they take more. Those of a parse that has ended wait without a
-/// slot, until the caller's deadline or the stall window passes.
+/// slot. When more than that waits in all, the ones of clients that take
+/// nothing for the stall window are freed.
 pub const DEFAULT_EVENT_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default for how long the parser waits on a client that is not draining
-/// before the parse is abandoned, and how long the events of a parse that
-/// has ended wait for a client that takes none.
+/// before the parse is abandoned. When too much waits for all clients, it is
+/// also how long a client may take nothing of what a finished parse left.
 ///
 /// Without it a client that opens streams and never reads them pins one
 /// blocking thread each, and enough of those take the whole pool. A consumer
@@ -272,6 +273,7 @@ impl XmlParseService for XmlGrpc {
             timeouts.event_queue_bytes,
             timeouts.consumer_stall,
             deadline,
+            (self.max_concurrent_parses as u64).saturating_mul(timeouts.event_queue_bytes as u64),
             Arc::clone(&self.metrics),
         );
         let stream = queue.stream(stats.clone());
@@ -305,8 +307,8 @@ impl XmlParseService for XmlGrpc {
                 Err(e) if e.is_panic() => Status::internal("the XML parser task panicked"),
                 Err(_) => Status::cancelled("the XML parser task was cancelled"),
             });
-            // The slot is free. The events that wait for the client now are
-            // bounded in time alone.
+            // The slot is free, so nothing counts this call any more, and what
+            // it leaves waiting is bounded here.
             queue.settle().await;
         });
 

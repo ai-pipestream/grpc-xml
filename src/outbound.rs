@@ -39,6 +39,9 @@ const BATCH_BYTES: usize = 256;
 /// reaches the client while the upload continues.
 const BATCH_WAIT: Duration = Duration::from_millis(2);
 
+/// How often the events of an idle client are weighed against the backlog.
+const BACKLOG_CHECK: Duration = Duration::from_millis(500);
+
 /// One item on the way to the client, with the queue bytes it holds.
 struct Queued {
     cost: u32,
@@ -53,7 +56,10 @@ struct Waiting {
     /// The last item of the call was added: its `ParseStatus` or a status.
     /// Nothing is added after it.
     ended: bool,
-    /// When the client last took an event, or the call began.
+    /// The parse gave up on the client, which took nothing for the stall
+    /// window.
+    stalled: bool,
+    /// When the transport last took an event, or the call began.
     taken: Instant,
     /// Wakes the stream when there is something new to take.
     stream: Option<Waker>,
@@ -73,6 +79,9 @@ pub struct EventQueue {
     pub stall: Duration,
     /// When the caller's deadline passes, if it stated one.
     deadline: Option<Instant>,
+    /// How many bytes of events may wait for all clients together before
+    /// those of idle clients whose parse has ended are freed.
+    backlog: u64,
 }
 
 /// What became of one event the parse tried to send.
@@ -91,6 +100,7 @@ impl EventQueue {
         capacity: usize,
         stall: Duration,
         deadline: Option<Instant>,
+        backlog: u64,
         metrics: Arc<Metrics>,
     ) -> Self {
         Self {
@@ -98,6 +108,7 @@ impl EventQueue {
                 items: VecDeque::new(),
                 held: 0,
                 ended: false,
+                stalled: false,
                 taken: Instant::now(),
                 stream: None,
             })),
@@ -107,6 +118,7 @@ impl EventQueue {
             capacity,
             stall,
             deadline,
+            backlog,
         }
     }
 
@@ -153,7 +165,10 @@ impl EventQueue {
                 .map_err(|_| refusal)
         });
         match permit {
-            Err(refusal) => refusal,
+            Err(refusal) => {
+                self.lock().stalled = matches!(refusal, Delivery::Stalled);
+                refusal
+            }
             Ok(Err(_)) => Delivery::Gone,
             Ok(Ok(permit)) => {
                 permit.forget();
@@ -175,25 +190,32 @@ impl EventQueue {
 
     /// End the call with a status, behind the events that wait. It holds no
     /// queue bytes, so it never waits itself. The first end of a call counts:
-    /// this does nothing after another.
+    /// this does nothing after another. An event that still waits for room is
+    /// refused, so that the parse behind it gives its slot back.
     pub fn end(&self, status: Status) {
-        self.add(
+        if self.add(
             Queued {
                 cost: 0,
                 item: Err(status),
             },
             true,
-        );
+        ) {
+            self.bytes.close();
+        }
     }
 
     /// End the call with a status in place of the events that wait, which are
     /// freed. A call that had failed already keeps the status that says why.
     /// One whose parse had succeeded loses its trailer with its events, and
-    /// one whose client has taken everything is left alone.
-    fn abandon(&self, status: Status) {
+    /// one whose client has taken everything is left alone, and so is one whose
+    /// client has taken something since `idle_since`.
+    fn abandon(&self, status: Status, idle_since: Option<Instant>) -> bool {
         let mut waiting = self.lock();
         if waiting.ended && waiting.items.is_empty() {
-            return;
+            return true;
+        }
+        if idle_since.is_some_and(|taken| taken != waiting.taken) {
+            return false;
         }
         let mut dropped = std::mem::take(&mut waiting.items);
         self.release(&mut waiting);
@@ -207,51 +229,78 @@ impl EventQueue {
         waiting.items.push_back(last);
         waiting.ended = true;
         self.bytes.close();
+        self.metrics.parses_unread.fetch_add(1, Ordering::Relaxed);
         let stream = waiting.stream.take();
         // Freeing thousands of events takes a while; the stream need not wait
         // for that.
         drop(waiting);
-        drop(dropped);
         if let Some(stream) = stream {
             stream.wake();
         }
+        drop(dropped);
+        true
     }
 
-    /// Wait until the client has taken everything or left, and give up on one
-    /// that does neither: when the caller's deadline passes, or when nothing
-    /// was taken for the stall window. The parse has ended by now and its slot
-    /// is free, so nothing else bounds how long its events stay. The window
-    /// starts now at the earliest: a client may upload everything before it
-    /// reads, and that can take longer than the window.
+    /// Wait until the client has taken everything or left. The parse has ended
+    /// by now and its slot is free, so its events must not wait for good:
+    ///
+    /// - When the caller's deadline passes, they are freed.
+    /// - A call without a deadline keeps them, however slowly its client
+    ///   reads, while there is room for them. Once more than `backlog` bytes
+    ///   wait for all clients, those that took nothing for the stall window
+    ///   lose theirs.
+    ///
+    /// The stall window alone would not do. The transport sees a client read
+    /// only when that gives it room again, for many clients half a window at
+    /// a time, and one that works on each event may take minutes for that.
     pub async fn settle(&self) {
         let ended = Instant::now();
         loop {
             // Registered before the look at the queue, so that what happens
             // between the two is not missed.
             let settled = self.settled.notified();
-            let stalls = {
+            let (taken, idle_from) = {
                 let waiting = self.lock();
-                if waiting.items.is_empty() {
+                // A status alone is not worth waiting for.
+                if waiting.held == 0 {
                     return;
                 }
-                waiting.taken.max(ended) + self.stall
-            };
-            let gives_up = self
-                .deadline
-                .map_or(stalls, |deadline| deadline.min(stalls));
-            if gives_up <= Instant::now() {
-                self.abandon(if gives_up == stalls {
-                    self.stalled()
+                // The window starts at the end of the parse at the earliest: a
+                // client may upload everything before it reads. For one that
+                // the parse waited for in vain it has passed already.
+                let from = if waiting.stalled {
+                    waiting.taken
                 } else {
+                    waiting.taken.max(ended)
+                };
+                (waiting.taken, from + self.stall)
+            };
+            let now = Instant::now();
+            if self.deadline.is_some_and(|deadline| deadline <= now) {
+                self.abandon(
                     Status::deadline_exceeded(
                         "the request deadline passed while events waited for the client to read",
-                    )
-                });
+                    ),
+                    None,
+                );
                 return;
             }
+            let look_again = if idle_from > now {
+                idle_from
+            } else if self.metrics.event_bytes_waiting.load(Ordering::Relaxed) > self.backlog {
+                if self.abandon(self.stalled(), Some(taken)) {
+                    return;
+                }
+                continue;
+            } else {
+                now + BACKLOG_CHECK
+            };
+            let look_again = self
+                .deadline
+                .map_or(look_again, |deadline| deadline.min(look_again));
             tokio::select! {
                 () = settled => {}
-                () = tokio::time::sleep_until(gives_up.into()) => {}
+                () = tokio::time::sleep_until(look_again.into()) => {}
             }
         }
     }
@@ -414,11 +463,21 @@ mod tests {
             .expect("deliver")
     }
 
+    /// A server with no room for the events of idle clients.
     fn queue(stall: Duration, deadline: Option<Duration>) -> (EventQueue, ParseStream) {
+        queue_with_backlog(stall, deadline, 0)
+    }
+
+    fn queue_with_backlog(
+        stall: Duration,
+        deadline: Option<Duration>,
+        backlog: u64,
+    ) -> (EventQueue, ParseStream) {
         let queue = EventQueue::new(
             64 * 1024,
             stall,
             deadline.map(|after| Instant::now() + after),
+            backlog,
             Metrics::new(),
         );
         let stream = queue.stream(InputStats::with_limit(1));
@@ -451,7 +510,10 @@ mod tests {
         }
         assert!(matches!(deliver(&queue, trailer()).await, Delivery::Sent));
         assert!(held(&queue) > 10_000);
-        queue.settle().await;
+        tokio::time::timeout(Duration::from_secs(10), queue.settle())
+            .await
+            .expect("the deadline ends the wait, not the stall window");
+        assert_eq!(queue.metrics.parses_unread.load(Ordering::Relaxed), 1);
         assert_eq!(held(&queue), 0);
         let (events, status) = ending(&mut stream).await;
         assert_eq!(events, 0, "a parse whose events are gone has no trailer");
@@ -483,6 +545,50 @@ mod tests {
         );
     }
 
+    /// An idle client loses its events only when the server needs the room.
+    #[tokio::test]
+    async fn events_of_an_idle_client_wait_while_there_is_room() {
+        let stall = Duration::from_millis(100);
+        let (queue, mut stream) = queue_with_backlog(stall, None, 5_000);
+        assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
+        assert!(matches!(deliver(&queue, trailer()).await, Delivery::Sent));
+        let settling = queue.clone();
+        let settling = tokio::spawn(async move { settling.settle().await });
+        tokio::time::sleep(3 * stall + BACKLOG_CHECK).await;
+        assert!(held(&queue) > 1000, "there is room");
+        // Another call's events.
+        let waiting = &queue.metrics.event_bytes_waiting;
+        waiting.fetch_add(5_000, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(10), settling)
+            .await
+            .expect("the backlog is looked at again")
+            .expect("settle");
+        assert_eq!(held(&queue), 5_000);
+        let (events, status) = ending(&mut stream).await;
+        assert_eq!(events, 0);
+        assert_eq!(status.expect("a status").code(), Code::DeadlineExceeded);
+    }
+
+    /// The parse has waited for this client for the whole window already.
+    #[tokio::test]
+    async fn a_client_that_stalled_the_parse_gets_no_second_window() {
+        let stall = Duration::from_secs(1);
+        let (queue, _stream) = queue(stall, None);
+        assert!(matches!(
+            deliver(&queue, text(60_000)).await,
+            Delivery::Sent
+        ));
+        assert!(matches!(
+            deliver(&queue, text(60_000)).await,
+            Delivery::Stalled
+        ));
+        queue.end(queue.stalled());
+        let ended = Instant::now();
+        queue.settle().await;
+        assert!(ended.elapsed() < stall / 2);
+        assert_eq!(held(&queue), 0);
+    }
+
     /// A client may upload everything before it reads, and a parse may find
     /// nothing to send for a long time. Neither counts against the client.
     #[tokio::test]
@@ -507,10 +613,14 @@ mod tests {
         assert!(matches!(deliver(&queue, trailer()).await, Delivery::Sent));
         let settling = queue.clone();
         let settling = tokio::spawn(async move { settling.settle().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let (events, status) = ending(&mut stream).await;
         assert_eq!((events, status.is_none()), (2, true));
-        settling.await.expect("settle");
-        queue.abandon(Status::internal("too late to matter"));
+        tokio::time::timeout(Duration::from_secs(5), settling)
+            .await
+            .expect("the wait ends with the last event")
+            .expect("settle");
+        queue.abandon(Status::internal("too late to matter"), None);
         assert_eq!(held(&queue), 0);
 
         let (queue, stream) = self::queue(STALL, None);
@@ -532,7 +642,7 @@ mod tests {
         let (queue, mut stream) = queue(STALL, None);
         let reading = tokio::spawn(async move { ending(&mut stream).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        queue.abandon(Status::deadline_exceeded("gone"));
+        queue.abandon(Status::deadline_exceeded("gone"), None);
         let (events, status) = tokio::time::timeout(Duration::from_secs(5), reading)
             .await
             .expect("the waiting stream is woken")
@@ -540,6 +650,43 @@ mod tests {
         assert_eq!((events, status.expect("a status").message()), (0, "gone"));
         assert!(matches!(deliver(&queue, text(1)).await, Delivery::Gone));
         assert_eq!(held(&queue), 0);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_took_an_event_just_now_is_not_idle() {
+        let (queue, mut stream) = queue(STALL, None);
+        assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
+        assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
+        assert!(matches!(deliver(&queue, trailer()).await, Delivery::Sent));
+        let taken = queue.lock().taken;
+        assert!(stream.next().await.expect("an event").is_ok());
+        assert!(!queue.abandon(queue.stalled(), Some(taken)));
+        let (events, status) = ending(&mut stream).await;
+        assert_eq!((events, status.is_none()), (2, true));
+    }
+
+    /// The upload can end a call while the parse waits for room.
+    #[tokio::test]
+    async fn an_end_refuses_the_event_that_waits_for_room() {
+        let (queue, mut stream) = queue(STALL, None);
+        assert!(matches!(
+            deliver(&queue, text(60_000)).await,
+            Delivery::Sent
+        ));
+        let waiting = queue.clone();
+        let waiting = tokio::spawn(async move { deliver(&waiting, text(60_000)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        queue.end(Status::invalid_argument("options twice"));
+        let refused = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the parse goes on at once")
+            .expect("deliver");
+        assert!(matches!(refused, Delivery::Gone));
+        let (events, status) = ending(&mut stream).await;
+        assert_eq!(
+            (events, status.expect("a status").code()),
+            (1, Code::InvalidArgument)
+        );
     }
 
     #[tokio::test]

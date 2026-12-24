@@ -133,7 +133,7 @@ event:
 | Over the byte cap, a request message over 1 MiB, or past the concurrency limit | `RESOURCE_EXHAUSTED` |
 | Malformed, truncated, entity-declaring, ambiguous, nested deeper than 1024 elements, or with anything but whitespace, comments and processing instructions after the root element (a concatenation of documents included) | `INVALID_ARGUMENT` |
 | A ZIP or gzip payload that is not a DCLX or METS-GBS archive | `UNIMPLEMENTED` |
-| The `grpc-timeout` deadline passed, no request message for 30 s, or nothing read for 30 s while events waited (4 MiB of them, or any once the parse has ended) | `DEADLINE_EXCEEDED` |
+| The `grpc-timeout` deadline passed, no request message for 30 s, or nothing read for 30 s while 4 MiB of events waited, or too many for the server (below) | `DEADLINE_EXCEEDED` |
 | A parser fault | `INTERNAL` |
 
 A stream never ends `OK` without its `status` event. A parse slot is taken
@@ -145,13 +145,21 @@ document before it reads anything still completes when the events fit; once
 a parse has ended, the rest of the upload is read and discarded so such a
 client always reaches the status.
 
-The events of a parse that has ended wait for the client without a slot, so
-they do not wait for good: when the deadline passes, or the client takes none
-for 30 s after the end of the parse, they are freed and the stream ends with
-`DEADLINE_EXCEEDED`, or with the status of the parse if it had failed. A client
-that reads slowly loses nothing, because every event it takes starts the 30 s
-again. The metrics line shows the encoded bytes that wait as
-`event_bytes_waiting`.
+The events of a parse that has ended wait for the client without a slot. When
+the call's deadline passes they are freed, and the stream ends with
+`DEADLINE_EXCEEDED`, or with the status of the parse if it had failed. Without
+a deadline they wait for as long as the client stays connected, however slowly
+it reads, while there is room: once more bytes of events wait for all clients
+than the running parses may hold (4 MiB for each slot), clients that have taken
+nothing for 30 s lose theirs, with the same status. The server sees a client
+read only when that makes room for more, which for many gRPC libraries is half
+a window at a time, so set a deadline on calls you may abandon, and read faster
+than that on a busy server.
+
+The metrics line shows the encoded bytes that wait as `event_bytes_waiting`,
+and the finished calls that lost their events as `unread`. An event that the
+transport has taken is out of reach: it takes one whole, however large, for a
+client that has any room.
 
 ## Live stream is the product
 
@@ -265,9 +273,9 @@ assert the policy from outside instead of trusting this section.
 | `GRPC_XML_WINDOW_BYTES` | 16 MiB | HTTP/2 initial stream and connection window |
 
 Metrics are a line on stdout on that interval: parses started, ok, failed,
-refused, capped, bytes in, events out, and a per-dialect count. The counters
-live in [`src/metrics.rs`](src/metrics.rs) if a Prometheus endpoint is ever
-wanted.
+refused, capped, bytes in, events out, calls whose events nobody took, bytes of
+events that wait, and a per-dialect count. The counters live in
+[`src/metrics.rs`](src/metrics.rs) if a Prometheus endpoint is ever wanted.
 
 ## Dialect coverage
 
