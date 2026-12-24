@@ -690,7 +690,8 @@ async fn calls_past_their_deadline_keep_no_events() {
     // The first document's events fit the queue, so its parse ends before
     // the deadline and only the events are left. The second's do not. Both are
     // more than the transport takes for a client that does not read.
-    for (paragraphs, finishes) in [(12_000, true), (60_000, false)] {
+    // The parses that have to end get more time for it.
+    for (paragraphs, finishes, seconds) in [(12_000, true, 10), (60_000, false, 3)] {
         let service = grpc_xml::service::XmlGrpc::new().with_max_concurrent_parses(SLOTS);
         let metrics = service.metrics();
         let waiting = || {
@@ -704,10 +705,10 @@ async fn calls_past_their_deadline_keep_no_events() {
         let mut held = 0;
         let started = Instant::now();
         while unread.len() < CALLS {
-            assert!(started.elapsed() < Duration::from_secs(25), "calls end");
+            assert!(started.elapsed() < Duration::from_secs(40), "calls end");
             let requests = common::frames(&document, options(), 256 * 1024);
             let mut request = tonic::Request::new(tokio_stream::iter(requests));
-            request.set_timeout(Duration::from_secs(3));
+            request.set_timeout(Duration::from_secs(seconds));
             match client.clone().parse_xml(request).await {
                 Ok(response) => unread.push(response.into_inner()),
                 Err(status) if status.code() == tonic::Code::ResourceExhausted => {
@@ -720,7 +721,7 @@ async fn calls_past_their_deadline_keep_no_events() {
         while waiting() > 0 {
             held = held.max(waiting());
             assert!(
-                started.elapsed() < Duration::from_secs(25),
+                started.elapsed() < Duration::from_secs(40),
                 "{} bytes of events wait for clients whose deadline has passed",
                 waiting()
             );
@@ -747,6 +748,8 @@ async fn finished_calls_wait_for_their_clients_without_a_slot() {
     let stall = Duration::from_millis(500);
     let service = grpc_xml::service::XmlGrpc::new()
         .with_max_concurrent_parses(1)
+        // Room for everything the calls leave, whatever the transport takes.
+        .with_event_queue_bytes(16 * 1024 * 1024)
         .with_consumer_stall(stall);
     let metrics = service.metrics();
     let client = common::client_with(service).await;
@@ -783,16 +786,19 @@ async fn finished_calls_wait_for_their_clients_without_a_slot() {
 async fn unread_calls_cannot_pile_up_events() {
     const SLOTS: usize = 2;
     const QUEUE: usize = 1024 * 1024;
+    const CALLS: usize = 20;
     let service = grpc_xml::service::XmlGrpc::new()
         .with_max_concurrent_parses(SLOTS)
         .with_event_queue_bytes(QUEUE)
         .with_consumer_stall(Duration::from_secs(1));
     let metrics = service.metrics();
     let client = common::client_with(service).await;
-    let document = big_jats(11_000);
+    // The events of each call fit the queue, so every parse ends, and those of
+    // all are far more than the transport and the room take together.
+    let document = big_jats(3_000);
     let started = Instant::now();
     let mut unread = Vec::new();
-    while unread.len() < 8 {
+    while unread.len() < CALLS {
         assert!(started.elapsed() < Duration::from_secs(60), "slots free up");
         let requests = common::frames(&document, options(), 256 * 1024);
         match client.clone().parse_xml(tokio_stream::iter(requests)).await {
@@ -816,6 +822,21 @@ async fn unread_calls_cannot_pile_up_events() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(load(&metrics.parses_ok), CALLS as u64);
+    let mut lost = 0;
+    for mut events in unread {
+        let (seen, ended) = drain(&mut events).await;
+        match ended {
+            Ok(()) => assert_eq!(kind(seen.last().expect("events")), "status"),
+            Err(status) => {
+                assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
+                assert!(status.message().contains("needed the room"), "{status}");
+                lost += 1;
+            }
+        }
+    }
+    assert_eq!(lost, load(&metrics.parses_unread));
+    assert!(lost < CALLS as u64, "the others kept theirs");
 }
 
 #[tokio::test]

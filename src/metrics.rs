@@ -31,15 +31,15 @@ pub struct Metrics {
     pub parses_capped: AtomicU64,
     /// Document bytes read from request streams.
     pub bytes_in: AtomicU64,
-    /// Events written to response streams, `ParseStatus` included.
+    /// Events that successful parses sent, `ParseStatus` included, also when
+    /// the client did not take them.
     pub events_out: AtomicU64,
     /// Calls whose parse had ended and whose waiting events were freed,
     /// because the client did not take them. They count as `parses_ok` or
-    /// `parses_failed` too, by how the parse went, and in `events_out`.
+    /// `parses_failed` too, by how the parse went.
     pub parses_unread: AtomicU64,
-    /// Encoded bytes of the events that wait for their clients right now. An
-    /// event larger than the queue counts as the whole queue, and one that
-    /// the transport has taken no longer counts.
+    /// Encoded bytes of the events that wait for their clients right now. One
+    /// that the transport has taken no longer counts.
     pub event_bytes_waiting: AtomicU64,
     /// Successful parses per dialect, indexed by [`Dialect`] declaration
     /// order.

@@ -42,8 +42,11 @@ const BATCH_WAIT: Duration = Duration::from_millis(2);
 /// How often the events of an idle client are weighed against the backlog.
 const BACKLOG_CHECK: Duration = Duration::from_millis(500);
 
-/// One item on the way to the client, with the queue bytes it holds.
+/// One item on the way to the client.
 struct Queued {
+    /// Its encoded size.
+    size: u64,
+    /// The queue bytes it holds: its size, but no more than the whole queue.
     cost: u32,
     item: Result<pb::ParseXmlResponse, Status>,
 }
@@ -51,8 +54,8 @@ struct Queued {
 /// What the parse and the stream share.
 struct Waiting {
     items: VecDeque<Queued>,
-    /// The queue bytes `items` hold.
-    held: usize,
+    /// The encoded size of all `items`.
+    held: u64,
     /// The last item of the call was added: its `ParseStatus` or a status.
     /// Nothing is added after it.
     ended: bool,
@@ -153,7 +156,8 @@ impl EventQueue {
         handle: &tokio::runtime::Handle,
         event: pb::ParseXmlResponse,
     ) -> Delivery {
-        let cost = u32::try_from(event.encoded_len().clamp(1, self.capacity)).unwrap_or(u32::MAX);
+        let size = event.encoded_len().max(1);
+        let cost = u32::try_from(size.min(self.capacity)).unwrap_or(u32::MAX);
         let permit = handle.block_on(async {
             let stalls = tokio::time::Instant::now() + self.stall;
             let (gives_up, refusal) = match self.deadline.map(tokio::time::Instant::from) {
@@ -175,6 +179,7 @@ impl EventQueue {
                 let last = matches!(event.event, Some(pb::parse_xml_response::Event::Status(_)));
                 if self.add(
                     Queued {
+                        size: size as u64,
                         cost,
                         item: Ok(event),
                     },
@@ -195,6 +200,7 @@ impl EventQueue {
     pub fn end(&self, status: Status) {
         if self.add(
             Queued {
+                size: 0,
                 cost: 0,
                 item: Err(status),
             },
@@ -207,21 +213,39 @@ impl EventQueue {
     /// End the call with a status in place of the events that wait, which are
     /// freed. A call that had failed already keeps the status that says why.
     /// One whose parse had succeeded loses its trailer with its events, and
-    /// one whose client has taken everything is left alone, and so is one whose
-    /// client has taken something since `idle_since`.
+    /// one whose client has taken every event is left alone.
+    ///
+    /// With `idle_since` it is done only to make room: not when the client has
+    /// taken something since, and not when the events of all clients together
+    /// fit the backlog. Whether they do is decided in one step with counting
+    /// these as gone, so that calls that look at the same time do not all go
+    /// for the room that one of them makes.
     fn abandon(&self, status: Status, idle_since: Option<Instant>) -> bool {
         let mut waiting = self.lock();
-        if waiting.ended && waiting.items.is_empty() {
+        if waiting.ended && waiting.held == 0 {
             return true;
         }
-        if idle_since.is_some_and(|taken| taken != waiting.taken) {
-            return false;
+        if let Some(idle_since) = idle_since {
+            let held = waiting.held;
+            let makes_room = idle_since == waiting.taken
+                && self
+                    .metrics
+                    .event_bytes_waiting
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |all| {
+                        (all > self.backlog).then(|| all - held)
+                    })
+                    .is_ok();
+            if !makes_room {
+                return false;
+            }
+            waiting.held = 0;
         }
         let mut dropped = std::mem::take(&mut waiting.items);
         self.release(&mut waiting);
         let last = match dropped.pop_back() {
             Some(failed) if failed.item.is_err() => failed,
             _ => Queued {
+                size: 0,
                 cost: 0,
                 item: Err(status),
             },
@@ -245,10 +269,9 @@ impl EventQueue {
     /// by now and its slot is free, so its events must not wait for good:
     ///
     /// - When the caller's deadline passes, they are freed.
-    /// - A call without a deadline keeps them, however slowly its client
-    ///   reads, while there is room for them. Once more than `backlog` bytes
-    ///   wait for all clients, those that took nothing for the stall window
-    ///   lose theirs.
+    /// - Until then they are kept, however slowly the client reads, while
+    ///   there is room for them. Once more than `backlog` bytes wait for all
+    ///   clients, those that took nothing for the stall window lose theirs.
     ///
     /// The stall window alone would not do. The transport sees a client read
     /// only when that gives it room again, for many clients half a window at
@@ -288,7 +311,12 @@ impl EventQueue {
             let look_again = if idle_from > now {
                 idle_from
             } else if self.metrics.event_bytes_waiting.load(Ordering::Relaxed) > self.backlog {
-                if self.abandon(self.stalled(), Some(taken)) {
+                let status = Status::deadline_exceeded(format!(
+                    "the server needed the room of the events that waited: no event taken for {} s \
+                     after the parse ended",
+                    self.stall.as_secs()
+                ));
+                if self.abandon(status, Some(taken)) {
                     return;
                 }
                 continue;
@@ -322,10 +350,10 @@ impl EventQueue {
             return false;
         }
         waiting.ended = last;
-        waiting.held += queued.cost as usize;
+        waiting.held += queued.size;
         self.metrics
             .event_bytes_waiting
-            .fetch_add(u64::from(queued.cost), Ordering::Relaxed);
+            .fetch_add(queued.size, Ordering::Relaxed);
         waiting.items.push_back(queued);
         let stream = waiting.stream.take();
         drop(waiting);
@@ -339,7 +367,7 @@ impl EventQueue {
     fn release(&self, waiting: &mut Waiting) {
         self.metrics
             .event_bytes_waiting
-            .fetch_sub(waiting.held as u64, Ordering::Relaxed);
+            .fetch_sub(waiting.held, Ordering::Relaxed);
         waiting.held = 0;
     }
 }
@@ -378,7 +406,7 @@ impl Stream for ParseStream {
             waiting.stream = Some(cx.waker().clone());
             return Poll::Pending;
         }
-        if !this.releasing && !waiting.ended && waiting.held < BATCH_BYTES {
+        if !this.releasing && !waiting.ended && waiting.held < BATCH_BYTES as u64 {
             let wait = this
                 .wait
                 .get_or_insert_with(|| Box::pin(tokio::time::sleep(BATCH_WAIT)));
@@ -389,15 +417,15 @@ impl Stream for ParseStream {
         }
         this.releasing = true;
         this.wait = None;
-        let Some(Queued { cost, item }) = waiting.items.pop_front() else {
+        let Some(Queued { size, cost, item }) = waiting.items.pop_front() else {
             return Poll::Pending;
         };
-        waiting.held -= cost as usize;
+        waiting.held -= size;
         waiting.taken = Instant::now();
         this.queue
             .metrics
             .event_bytes_waiting
-            .fetch_sub(u64::from(cost), Ordering::Relaxed);
+            .fetch_sub(size, Ordering::Relaxed);
         if cost > 0 {
             this.queue.bytes.add_permits(cost as usize);
         }
@@ -522,7 +550,7 @@ mod tests {
 
     #[tokio::test]
     async fn events_of_a_finished_parse_are_freed_after_the_stall_window() {
-        let (queue, mut stream) = queue(Duration::from_millis(400), None);
+        let (queue, mut stream) = queue(Duration::from_millis(1000), None);
         for _ in 0..4 {
             assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
         }
@@ -530,11 +558,14 @@ mod tests {
         let settling = queue.clone();
         let settling = tokio::spawn(async move { settling.settle().await });
         // Taking one starts the window again.
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(stream.next().await.expect("an event").is_ok());
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(held(&queue) > 3000, "the client is slow, not gone");
-        settling.await.expect("settle");
+        tokio::time::timeout(Duration::from_secs(10), settling)
+            .await
+            .expect("the window ends")
+            .expect("settle");
         assert_eq!(held(&queue), 0);
         let (events, status) = ending(&mut stream).await;
         assert_eq!(events, 0);
@@ -569,6 +600,68 @@ mod tests {
         assert_eq!(status.expect("a status").code(), Code::DeadlineExceeded);
     }
 
+    /// An event larger than the queue takes the whole queue, and its own size
+    /// of the room for all clients.
+    #[tokio::test]
+    async fn an_event_larger_than_the_queue_counts_with_its_size() {
+        let stall = Duration::from_millis(100);
+        let (queue, mut stream) = queue_with_backlog(stall, None, 128 * 1024);
+        assert!(matches!(
+            deliver(&queue, text(1024 * 1024)).await,
+            Delivery::Sent
+        ));
+        assert!(held(&queue) > 1024 * 1024);
+        assert_eq!(queue.bytes.available_permits(), 0);
+        queue.end(Status::invalid_argument("malformed"));
+        tokio::time::timeout(Duration::from_secs(10), queue.settle())
+            .await
+            .expect("more waits than there is room for");
+        assert_eq!(held(&queue), 0);
+        assert_eq!(ending(&mut stream).await.0, 0);
+
+        let (queue, mut stream) = queue_with_backlog(stall, None, 128 * 1024);
+        assert!(matches!(
+            deliver(&queue, text(1024 * 1024)).await,
+            Delivery::Sent
+        ));
+        assert!(stream.next().await.expect("an event").is_ok());
+        assert_eq!(held(&queue), 0);
+        assert_eq!(queue.bytes.available_permits(), queue.capacity);
+    }
+
+    /// Calls that look at the backlog at the same time do not all lose their
+    /// events for the room that one of them makes.
+    #[tokio::test]
+    async fn no_more_events_are_freed_than_needed() {
+        let (queue, _stream) = queue_with_backlog(STALL, None, 1_500);
+        assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
+        assert!(matches!(deliver(&queue, trailer()).await, Delivery::Sent));
+        let taken = queue.lock().taken;
+        // Another call made room after this one saw that there was none.
+        assert!(!queue.abandon(queue.stalled(), Some(taken)));
+        assert!(held(&queue) > 1000);
+        let waiting = &queue.metrics.event_bytes_waiting;
+        waiting.fetch_add(1_000, Ordering::Relaxed);
+        assert!(queue.abandon(queue.stalled(), Some(taken)));
+        assert_eq!(held(&queue), 1_000);
+    }
+
+    /// A status on its own is nothing to free.
+    #[tokio::test]
+    async fn a_client_that_took_every_event_lost_none() {
+        let (queue, mut stream) = queue(STALL, None);
+        assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
+        queue.end(Status::invalid_argument("malformed"));
+        assert!(stream.next().await.expect("an event").is_ok());
+        assert!(queue.abandon(queue.stalled(), None));
+        assert_eq!(queue.metrics.parses_unread.load(Ordering::Relaxed), 0);
+        let (events, status) = ending(&mut stream).await;
+        assert_eq!(
+            (events, status.expect("a status").code()),
+            (0, Code::InvalidArgument)
+        );
+    }
+
     /// The parse has waited for this client for the whole window already.
     #[tokio::test]
     async fn a_client_that_stalled_the_parse_gets_no_second_window() {
@@ -584,7 +677,9 @@ mod tests {
         ));
         queue.end(queue.stalled());
         let ended = Instant::now();
-        queue.settle().await;
+        tokio::time::timeout(Duration::from_secs(10), queue.settle())
+            .await
+            .expect("no reason to wait");
         assert!(ended.elapsed() < stall / 2);
         assert_eq!(held(&queue), 0);
     }
@@ -593,7 +688,7 @@ mod tests {
     /// nothing to send for a long time. Neither counts against the client.
     #[tokio::test]
     async fn the_stall_window_of_a_finished_parse_starts_when_it_ends() {
-        let stall = Duration::from_millis(400);
+        let stall = Duration::from_secs(1);
         let (queue, mut stream) = queue(stall, None);
         assert!(matches!(deliver(&queue, text(1000)).await, Delivery::Sent));
         tokio::time::sleep(2 * stall).await;

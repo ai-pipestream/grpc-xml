@@ -147,11 +147,14 @@ client always reaches the status.
 
 The events of a parse that has ended wait for the client without a slot. When
 the call's deadline passes they are freed, and the stream ends with
-`DEADLINE_EXCEEDED`, or with the status of the parse if it had failed. Without
-a deadline they wait for as long as the client stays connected, however slowly
-it reads, while there is room: once more bytes of events wait for all clients
-than the running parses may hold (4 MiB for each slot), clients that have taken
-nothing for 30 s lose theirs, with the same status. The server sees a client
+`DEADLINE_EXCEEDED`, or with the status of the parse if it had failed. Until
+then, or without a deadline for as long as the client stays connected, they
+wait, however slowly it reads, while there is room: once more bytes of events
+wait for all clients than there are parse slots times 4 MiB, clients that have
+taken nothing for 30 s since their parse ended lose theirs, with the same
+status. Nothing is freed for room in those first 30 s, and the bytes are
+encoded ones: many small events take about 20 times as much memory. The server
+sees a client
 read only when that makes room for more, which for many gRPC libraries is half
 a window at a time, so set a deadline on calls you may abandon, and read faster
 than that on a busy server.
