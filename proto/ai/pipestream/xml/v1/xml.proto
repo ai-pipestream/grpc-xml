@@ -627,10 +627,9 @@ message TextItem {
   // populated when `ParseOptions.emit_inline_spans` is set.
   repeated InlineSpan spans = 11;
 
-  // Where the item sits on its page, in the coordinates the preceding
-  // `Page` event names. Set only where the source has real coordinates: the
-  // hOCR pages of a Google Books export, and DocLang items that open with
-  // `location` elements. A DocLang box may reach past its page.
+  // Where the item sits, in the coordinates the preceding `Page` event names.
+  // Set for the hOCR pages of a Google Books export and for DocLang items that
+  // open with `location` elements, whose box may reach past the page.
   optional BoundingBox bbox = 12;
 
   // Page the item is on, matching a `Page.page_no`. Always set with `bbox`,
@@ -638,10 +637,9 @@ message TextItem {
   optional uint32 page_no = 13;
 
   // Qualified name of the source element that produced the item, as written
-  // (`article-title`, `mml:math`). `path` locates the element and this names
-  // it, which is what a consumer matching on the source vocabulary needs
-  // without re-splitting a path. Empty for an item the archive drivers
-  // synthesize rather than read from one element.
+  // (`article-title`, `mml:math`), for a consumer that matches on the source
+  // vocabulary. Empty for an item the archive drivers synthesize rather than
+  // read from one element.
   string element_name = 14;
 
   // Resolved namespace URI of that element, empty when it is unqualified.
@@ -663,9 +661,8 @@ message TextItem {
   optional uint64 byte_end = 17;
 
   // True when any part of `text` came from a CDATA section rather than from
-  // ordinary character data. The text is identical either way; what differs
-  // is that the source declared it exempt from markup, which is worth
-  // knowing about a fragment that contains angle brackets.
+  // ordinary character data: the source declared it exempt from markup, which
+  // is worth knowing about a fragment that contains angle brackets.
   bool from_cdata = 18;
 
   // For `XML_ITEM_LABEL_LIST_ITEM`: how deeply the list this item belongs to
@@ -676,10 +673,8 @@ message TextItem {
 
   // For `XML_ITEM_LABEL_LIST_ITEM`: true when the list the item belongs to
   // is an ordered one, as the source declares the *list* (a JATS
-  // `list/@list-type`, an `ol` element). This is a different statement from
-  // `ordinal`, which is the number the source gave this one item: a source
-  // may declare an ordered list and number none of its items, or number an
-  // item in a list it never called ordered.
+  // `list/@list-type`, an `ol` element). `ordinal` is the number the source
+  // gave this one item, which it may do or not in either kind of list.
   bool enumerated = 20;
 
   // Per-word boxes inside this item, in reading order. Only the archive
@@ -689,10 +684,8 @@ message TextItem {
 
   // Alternative text authored for a picture, from a JATS `alt-text` on the
   // `fig` or on its single direct `graphic`. Absent when the source states
-  // none, and absent when the figure has more than one alternative or more
-  // than one graphic rendition, because choosing one would invent a
-  // description the source did not uniquely state. Only set on
-  // `XML_ITEM_LABEL_PICTURE`.
+  // none, and when the figure has several alternatives or graphics, because
+  // choosing one would invent a description. Only on `XML_ITEM_LABEL_PICTURE`.
   optional string alt_text = 22;
 }
 
@@ -705,10 +698,9 @@ message TableStart {
   // Unique within one parse.
   string table_ref = 2;
 
-  // Caption text, when the source carries one *before* the table body.
-  // A caption that follows the body arrives as a `TextItem` with
-  // `XML_ITEM_LABEL_CAPTION` instead, because the table has already
-  // streamed by then.
+  // Caption text, when the source carries one *before* the table body. One
+  // that follows the body arrives as a `TextItem` with
+  // `XML_ITEM_LABEL_CAPTION`, because the table has streamed by then.
   optional string caption = 3;
 
   // Positional path of the source table element.
@@ -721,12 +713,9 @@ message TableStart {
   CollectorSource source = 6;
 
   // Where `caption` sits on its page, as `TextItem.bbox` says it of an item.
-  // Set for a DocLang caption that opens with `location` elements.
   optional BoundingBox caption_bbox = 7;
 
-  // Page `caption` is on, matching a `Page.page_no`. Always set with
-  // `caption_bbox`, and also for a caption without a box in a document that
-  // has pages.
+  // Page `caption` is on, as `TextItem.page_no` says it of an item.
   optional uint32 caption_page_no = 8;
 }
 
