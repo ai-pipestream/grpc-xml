@@ -32,6 +32,8 @@ fn fold(source: &str) -> doc::Document {
 /// in its scenario, so the Document has to tell the two apart.
 #[test]
 fn an_axis_says_which_part_of_the_context_it_stands_in() {
+    use doc::XbrlContextPart::{Scenario, Segment};
+
     const MEMBER: &str = r#"<xbrldi:explicitMember dimension="t:Axis">t:M</xbrldi:explicitMember>"#;
     let source = format!(
         r#"<xbrl xmlns="http://www.xbrl.org/2003/instance" xmlns:xbrldi="http://xbrl.org/2006/xbrldi" xmlns:t="urn:t">
@@ -54,7 +56,6 @@ fn an_axis_says_which_part_of_the_context_it_stands_in() {
         .iter()
         .map(|cell| (cell.text.as_str(), cell.xbrl_context_part()))
         .collect();
-    use doc::XbrlContextPart::{Scenario, Segment};
     assert_eq!(
         cells,
         [
