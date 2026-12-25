@@ -37,6 +37,7 @@ use crate::sniff::{self, Dialect};
 mod doclang;
 mod driver;
 mod encoding;
+mod held;
 mod island;
 mod jats;
 pub(crate) mod meta;
@@ -220,7 +221,7 @@ impl InputStats {
 /// The variants are the gRPC status codes the fleet rules fix, named for the
 /// cause rather than the code so the mapping in [`crate::service`] is the
 /// only place that knows about gRPC.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
     /// The bytes are not well-formed XML. `INVALID_ARGUMENT`.
     Malformed(String),
@@ -582,13 +583,15 @@ struct Capture {
     from_cdata: bool,
     attributes: Vec<pb::Attribute>,
     /// The box a `DocLang` item states at its head.
-    corners: Corners,
+    corners: Option<Box<Corners>>,
     /// Inline runs recognized inside this capture, in the order they opened.
     spans: Vec<SpanBuild>,
     /// The runs of the text it started with (see [`jats::Lead`]).
     lead_spans: Vec<pb::InlineSpan>,
     /// The block it heads once it has a text (see [`jats::Lead`]).
     heads: Option<usize>,
+    /// The number it started with, as an item (see [`jats::Lead`]).
+    number: Option<Box<pb::TextItem>>,
     /// The list this item belongs to, read off the open-element stack when
     /// the capture opens; only a list item ever has one.
     list: Option<ListPlacement>,

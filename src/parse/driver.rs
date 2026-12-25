@@ -13,7 +13,7 @@ use quick_xml::events::{BytesText, Event};
 use quick_xml::name::ResolveResult;
 
 use super::{
-    Capture, CaptureKind, Corners, Frame, ListPlacement, MAX_DEPTH, MAX_INLINE_SPANS,
+    Capture, CaptureKind, Frame, ListPlacement, MAX_DEPTH, MAX_INLINE_SPANS,
     MAX_OPEN_ELEMENTS_SHOWN, OwnText, ParseError, PendingCaption, PendingFigure, SpanBuild, Step,
     attribute_value, collapse, collapse_positions, collapsed_range, convert_error,
     resolve_reference,
@@ -31,11 +31,8 @@ impl<R: BufRead> Driver<'_, R> {
     /// document was mapped with, for the process counters.
     pub(super) fn run(&mut self) -> Result<Dialect, ParseError> {
         self.read_prolog()?;
-        let read = self.content_loop();
-        if read.is_err() {
-            self.deliver_held_back();
-        }
-        read?;
+        self.content_loop()
+            .inspect_err(|error| self.deliver_held_back(error))?;
         self.read_epilog()?;
         self.emit_status()?;
         Ok(self.dialect)
@@ -483,40 +480,6 @@ impl<R: BufRead> Driver<'_, R> {
         Ok(self.stack.is_empty())
     }
 
-    /// The element at `depth` is over: let out what waited for that.
-    fn settle(&mut self, depth: usize) -> Result<(), ParseError> {
-        self.doclang_end(depth)?;
-        if self
-            .figures
-            .last()
-            .is_some_and(|figure| figure.depth == depth)
-        {
-            self.flush_pending_figure()?;
-        }
-        self.flush_label()?;
-        if let Some(pending) = self.pending_caption.as_ref()
-            && depth == pending.wrapper_depth
-        {
-            self.flush_pending_caption()?;
-        }
-        Ok(())
-    }
-
-    /// The document broke off. What was read to its end but waited for an end
-    /// tag, for the grid or for a box goes out as if the open elements closed
-    /// here. The text of an element that is still open is not whole and stays
-    /// out.
-    fn deliver_held_back(&mut self) {
-        while !self.stack.is_empty() {
-            // The error that ended the parse is the one to report, not a
-            // client that has gone meanwhile.
-            if self.settle(self.stack.len()).is_err() {
-                return;
-            }
-            self.stack.pop();
-        }
-    }
-
     pub(super) fn on_text(&mut self, text: &str, from_cdata: bool) {
         if self.island.is_some() {
             let _ = self
@@ -767,6 +730,7 @@ impl<R: BufRead> Driver<'_, R> {
             text: lead.text,
             lead_spans: lead.spans,
             heads: lead.heads,
+            number: lead.number,
             path: self.path(),
             element_id: attrs.get("id").map(str::to_owned),
             element_name: qname.to_owned(),
@@ -776,7 +740,7 @@ impl<R: BufRead> Driver<'_, R> {
             byte_start: self.event_start,
             from_cdata: false,
             attributes: self.reportable_attributes(attrs),
-            corners: Corners::default(),
+            corners: None,
             spans: Vec::new(),
             list,
             kind,
@@ -905,7 +869,9 @@ impl<R: BufRead> Driver<'_, R> {
         let (text, positions) = collapse_positions(&capture.text);
         // Read before a blank item is dropped, so that what is wrong with its
         // locations is still said.
-        let bbox = self.finish_box(&capture.corners);
+        let bbox = capture
+            .corners
+            .and_then(|corners| self.finish_box(&corners));
         if text.is_empty() {
             return Ok(());
         }
@@ -976,39 +942,6 @@ impl<R: BufRead> Driver<'_, R> {
             return Ok(());
         };
         item.index = self.next_index();
-        self.counts.text_items += 1;
-        self.send(pb::parse_xml_response::Event::TextItem(item))
-    }
-
-    pub(super) fn flush_pending_caption(&mut self) -> Result<(), ParseError> {
-        let Some(pending) = self.pending_caption.take() else {
-            return Ok(());
-        };
-        let item = pb::TextItem {
-            index: self.next_index(),
-            label: pb::XmlItemLabel::Caption as i32,
-            role: String::new(),
-            text: pending.text,
-            level: None,
-            ordinal: None,
-            path: pending.path,
-            element_id: pending.element_id,
-            attributes: Vec::new(),
-            source: Some(self.source.clone()),
-            bbox: pending.bbox,
-            page_no: None,
-            spans: pending.spans,
-            element_name: pending.element_name,
-            namespace: pending.namespace,
-            byte_start: Some(pending.byte_start),
-            byte_end: Some(pending.byte_end),
-            from_cdata: pending.from_cdata,
-            // A caption is never a list item.
-            list_depth: None,
-            enumerated: false,
-            words: Vec::new(),
-            alt_text: None,
-        };
         self.counts.text_items += 1;
         self.send(pb::parse_xml_response::Event::TextItem(item))
     }
@@ -1315,12 +1248,11 @@ impl<R: BufRead> Driver<'_, R> {
         &mut self,
         mut event: pb::parse_xml_response::Event,
     ) -> Result<(), ParseError> {
-        if !matches!(event, pb::parse_xml_response::Event::Info(_)) {
-            match self.hold_for_grid(event)? {
-                Some(ready) => event = ready,
-                None => return Ok(()),
-            }
-            self.announce_doclang_page()?;
+        if self.is_doclang()
+            && !matches!(event, pb::parse_xml_response::Event::Info(_))
+            && self.before_event(&event)?
+        {
+            return self.hold(event);
         }
         if let pb::parse_xml_response::Event::TextItem(item) = &mut event
             && item.page_no.is_none()

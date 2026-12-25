@@ -34,6 +34,8 @@ const GRID_UNIT: &str = "grid";
 enum Head {
     Expected,
     Open,
+    /// Open, and the grid is known.
+    Stated,
     Over,
 }
 
@@ -49,8 +51,8 @@ pub(super) struct Geometry {
     /// True once a `location` was counted on a resolution of its own while
     /// the document could still state another grid than the one known so far.
     converted: bool,
-    /// Events of the head that wait for the grid, because the page they are
-    /// on goes out before them.
+    /// Events of the head that wait for the grid, or to know whether the head
+    /// is on a page, because the page they are on goes out before them.
     held: Vec<pb::parse_xml_response::Event>,
     /// The open `picture` elements, innermost last. Their boxes follow their
     /// start tags.
@@ -121,6 +123,7 @@ impl<R: BufRead> Driver<'_, R> {
 
     /// Read what a start tag says about geometry, before the mapping rules
     /// see the element. Its own frame is not on the stack yet.
+    #[inline(never)]
     pub(super) fn doclang_start(&mut self, local: &str, attrs: &Attrs) -> Result<(), ParseError> {
         let depth = self.stack.len();
         match local {
@@ -128,7 +131,7 @@ impl<R: BufRead> Driver<'_, R> {
                 // Only the head of an item states its box: a child of the
                 // item, before any of its text.
                 let corners = if let Some(capture) = self.capture.as_mut() {
-                    let corners = &mut capture.corners;
+                    let corners: &mut Corners = capture.corners.get_or_insert_default();
                     if !corners.text_begun {
                         let new = &capture.text[corners.looked_at..];
                         corners.text_begun = !new.chars().all(char::is_whitespace);
@@ -188,7 +191,8 @@ impl<R: BufRead> Driver<'_, R> {
                     self.grid_axis(attrs, "width"),
                     self.grid_axis(attrs, "height"),
                 );
-                self.end_doclang_head()
+                self.geometry.head = Head::Stated;
+                self.announce_doclang_page()
             }
             // What a picture may state before its locations.
             "label" | "thread" | "xref" | "href" | "layer" => Ok(()),
@@ -232,36 +236,62 @@ impl<R: BufRead> Driver<'_, R> {
         })
     }
 
-    /// The grid is known now: let out what waited for it.
+    /// The head says no more: let out what waited for it, on no page when it
+    /// has none.
     pub(super) fn end_doclang_head(&mut self) -> Result<(), ParseError> {
         self.geometry.head = Head::Over;
         if self.geometry.held.is_empty() {
             return Ok(());
         }
-        self.announce_doclang_page()
+        if self.geometry.page.is_some() {
+            return self.announce_doclang_page();
+        }
+        self.send_held()
+    }
+
+    fn send_held(&mut self) -> Result<(), ParseError> {
+        for event in std::mem::take(&mut self.geometry.held) {
+            self.send(event)?;
+        }
+        Ok(())
     }
 
     /// What has to happen before an event goes out. Items of open pictures
     /// that wait for their boxes were numbered before it, so they go first,
-    /// with the box read so far. An event of the head that goes out after a
-    /// page, whose size the head may still state, is held back. Returns the
-    /// event when it need not wait.
-    pub(super) fn hold_for_grid(
+    /// with the box read so far. An event of the head is held back while the
+    /// head may still state the size of its page, or that it has one. Returns
+    /// whether the event has to be held.
+    ///
+    /// It does not take the event: one is several hundred bytes, and moving
+    /// each in and out showed in the time of a parse.
+    #[inline(never)]
+    pub(super) fn before_event(
         &mut self,
-        event: pb::parse_xml_response::Event,
-    ) -> Result<Option<pb::parse_xml_response::Event>, ParseError> {
+        event: &pb::parse_xml_response::Event,
+    ) -> Result<bool, ParseError> {
         if !matches!(event, pb::parse_xml_response::Event::Page(_)) {
             self.send_held_pictures()?;
         }
-        let geometry = &mut self.geometry;
-        if geometry.head != Head::Open || geometry.announced || geometry.page.is_none() {
-            return Ok(Some(event));
+        let geometry = &self.geometry;
+        let waits = match geometry.head {
+            Head::Open => !geometry.announced,
+            Head::Stated => geometry.page.is_none(),
+            Head::Expected | Head::Over => false,
+        };
+        if !waits {
+            self.announce_doclang_page()?;
         }
-        geometry.held.push(event);
-        if geometry.held.len() >= MAX_HELD {
+        Ok(waits)
+    }
+
+    /// Keep an event of the head until the head is over.
+    #[inline(never)]
+    pub(super) fn hold(&mut self, event: pb::parse_xml_response::Event) -> Result<(), ParseError> {
+        self.geometry.held.push(event);
+        if self.geometry.held.len() >= MAX_HELD {
             self.end_doclang_head()?;
         }
-        Ok(None)
+        Ok(())
     }
 
     /// A `page_break`, which `DocLang` defines as an empty element.
@@ -338,8 +368,9 @@ impl<R: BufRead> Driver<'_, R> {
 
     /// The end tag of the element at `depth`. A picture that names no image
     /// is still an item when it says where it is.
+    #[inline(never)]
     pub(super) fn doclang_end(&mut self, depth: usize) -> Result<(), ParseError> {
-        if depth == 2 && self.geometry.head == Head::Open {
+        if depth == 2 && matches!(self.geometry.head, Head::Open | Head::Stated) {
             self.end_doclang_head()?;
         }
         if self
@@ -439,10 +470,7 @@ impl<R: BufRead> Driver<'_, R> {
             member: None,
             source: Some(self.source.clone()),
         }))?;
-        for event in std::mem::take(&mut self.geometry.held) {
-            self.send(event)?;
-        }
-        Ok(())
+        self.send_held()
     }
 }
 

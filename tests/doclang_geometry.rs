@@ -811,6 +811,54 @@ async fn a_box_converted_before_the_grid_is_known_is_dropped() {
     assert!(!warned(&events, pb::WarningCode::MalformedValue));
 }
 
+/// Whether the head is on a page shows only later in it.
+#[tokio::test]
+async fn an_unplaced_title_waits_for_the_page_of_its_head() {
+    let client = client().await;
+    let box_at = at([1, 2, 3, 4]);
+    let boxed = Some((1.0, 2.0, 3.0, 4.0));
+    let size = "<default_resolution width=\"100\" height=\"200\"/>";
+    for head in [
+        format!("<title>t</title><text>{box_at}b</text>"),
+        format!("{size}<title>t</title><text>{box_at}b</text>"),
+        format!("<title>t</title>{size}<text>{box_at}b</text>"),
+    ] {
+        let xml = doclang(&format!("<head>{head}</head><text>c</text>"));
+        let events = parse_ok(&client, &xml, options()).await;
+        assert_eq!(pages(&events).len(), 1, "{head}");
+        let page = events
+            .iter()
+            .position(|event| matches!(event.event, Some(pb::parse_xml_response::Event::Page(_))));
+        let first = events.iter().position(|event| {
+            matches!(
+                event.event,
+                Some(pb::parse_xml_response::Event::TextItem(_))
+            )
+        });
+        assert!(page < first, "{head}");
+        assert_eq!(
+            placed(&events),
+            [
+                ("t", Some(1), None),
+                ("b", Some(1), boxed),
+                ("c", Some(1), None)
+            ],
+            "{head}"
+        );
+    }
+
+    // A head without a place is over before the body says anything.
+    for head in ["<title>t</title>", &format!("{size}<title>t</title>")] {
+        let xml = doclang(&format!("<head>{head}</head><text>{box_at}b</text>"));
+        let events = parse_ok(&client, &xml, options()).await;
+        assert_eq!(
+            placed(&events),
+            [("t", None, None), ("b", Some(1), boxed)],
+            "{head}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_document_that_breaks_off_delivers_what_came_before() {
     let client = client().await;
