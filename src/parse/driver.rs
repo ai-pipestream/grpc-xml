@@ -1254,10 +1254,14 @@ impl<R: BufRead> Driver<'_, R> {
         {
             return self.hold(event);
         }
-        if let pb::parse_xml_response::Event::TextItem(item) = &mut event
-            && item.page_no.is_none()
-        {
-            item.page_no = self.geometry.page();
+        match &mut event {
+            pb::parse_xml_response::Event::TextItem(item) if item.page_no.is_none() => {
+                item.page_no = self.geometry.page();
+            }
+            pb::parse_xml_response::Event::TableStart(table) if table.caption.is_some() => {
+                table.caption_page_no = self.geometry.page();
+            }
+            _ => {}
         }
         if (self.emit)(pb::ParseXmlResponse { event: Some(event) }) {
             Ok(())

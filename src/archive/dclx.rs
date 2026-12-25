@@ -13,7 +13,7 @@ use super::dclx_images::{
 };
 use super::{budget_for, read_inflated, stream_error, zip_error_message};
 use crate::document_fold::DocumentFold;
-use crate::parse::{self, EmitFn, InputStats, ParseConfig, ParseError};
+use crate::parse::{self, EmitFn, InputStats, ParseConfig, ParseError, bbox_of};
 use crate::proto::v1 as pb;
 use crate::sniff::{Dialect, Evidence};
 
@@ -163,9 +163,8 @@ pub(super) fn parse<R: BufRead>(
                 "px".clone_into(&mut page.unit);
             }
         }
-        if let (Some((x, y)), Some(pb::parse_xml_response::Event::TextItem(item))) =
-            (scale, event.event.as_mut())
-            && let Some(bbox) = item.bbox.as_mut()
+        if let (Some((x, y)), Some(event)) = (scale, event.event.as_mut())
+            && let Some(Some(bbox)) = bbox_of(event)
         {
             bbox.left *= x;
             bbox.right *= x;

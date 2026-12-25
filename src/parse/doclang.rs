@@ -179,8 +179,8 @@ impl<R: BufRead> Driver<'_, R> {
                          so no item before that has a box",
                     );
                     for event in &mut self.geometry.held {
-                        if let pb::parse_xml_response::Event::TextItem(item) = event {
-                            item.bbox = None;
+                        if let Some(bbox) = bbox_of(event) {
+                            *bbox = None;
                         }
                     }
                     if let Some(caption) = &mut self.pending_caption {
@@ -471,6 +471,17 @@ impl<R: BufRead> Driver<'_, R> {
             source: Some(self.source.clone()),
         }))?;
         self.send_held()
+    }
+}
+
+/// The box of an item, or of the caption a table opens with.
+pub(crate) fn bbox_of(
+    event: &mut pb::parse_xml_response::Event,
+) -> Option<&mut Option<pb::BoundingBox>> {
+    match event {
+        pb::parse_xml_response::Event::TextItem(item) => Some(&mut item.bbox),
+        pb::parse_xml_response::Event::TableStart(table) => Some(&mut table.caption_bbox),
+        _ => None,
     }
 }
 
