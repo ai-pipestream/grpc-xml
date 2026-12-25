@@ -9,8 +9,10 @@
 //! inside — and hands each finished item to `emit` the moment its end tag is
 //! read. The generic rules are the one variation: an open element may hold
 //! the run of its own text that a child start tag interrupted, and that run
-//! goes out the moment the child begins. There is no document, no tree, and nothing that could be flushed at
-//! the end, which is what makes the batch-regression test in
+//! goes out the moment the child begins. A caption, the number of a heading,
+//! the pictures of a JATS figure and the head of a `DocLang` document wait for
+//! what they belong to, no longer than the element around them is open. There
+//! is no document and no tree, which is what makes the batch-regression test in
 //! `tests/live_stream.rs` mechanical rather than aspirational.
 //!
 //! The other half of the design is that the driver knows no dialects. Every
@@ -32,8 +34,10 @@ use crate::document_fold::DocumentFold;
 use crate::proto::v1 as pb;
 use crate::sniff::{self, Dialect};
 
+mod doclang;
 mod driver;
 mod encoding;
+mod held;
 mod island;
 mod jats;
 pub(crate) mod meta;
@@ -41,9 +45,11 @@ mod repair;
 mod table;
 mod xbrl;
 
+pub(crate) use doclang::bbox_of;
 pub(crate) use driver::{namespace_bindings, root_attributes, schema_locations};
 pub(crate) use encoding::decoding_reader;
 
+use doclang::{Corners, Geometry};
 use island::Island;
 use repair::{RepairReader, RepairTally};
 use table::Table;
@@ -216,7 +222,7 @@ impl InputStats {
 /// The variants are the gRPC status codes the fleet rules fix, named for the
 /// cause rather than the code so the mapping in [`crate::service`] is the
 /// only place that knows about gRPC.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
     /// The bytes are not well-formed XML. `INVALID_ARGUMENT`.
     Malformed(String),
@@ -483,7 +489,7 @@ fn drive<R: BufRead>(
         contexts: HashMap::new(),
         units: HashMap::new(),
         repairs,
-        doclang_page: paged.then_some(1),
+        geometry: Geometry::new(paged),
     };
     driver.run()
 }
@@ -577,12 +583,16 @@ struct Capture {
     /// True once any part of `text` has come from a CDATA section.
     from_cdata: bool,
     attributes: Vec<pb::Attribute>,
+    /// The box a `DocLang` item states at its head.
+    corners: Option<Box<Corners>>,
     /// Inline runs recognized inside this capture, in the order they opened.
     spans: Vec<SpanBuild>,
     /// The runs of the text it started with (see [`jats::Lead`]).
     lead_spans: Vec<pb::InlineSpan>,
     /// The block it heads once it has a text (see [`jats::Lead`]).
     heads: Option<usize>,
+    /// The number it started with, as an item (see [`jats::Lead`]).
+    number: Option<Box<pb::TextItem>>,
     /// The list this item belongs to, read off the open-element stack when
     /// the capture opens; only a list item ever has one.
     list: Option<ListPlacement>,
@@ -642,6 +652,7 @@ struct PendingCaption {
     byte_start: u64,
     byte_end: u64,
     from_cdata: bool,
+    bbox: Option<pb::BoundingBox>,
     spans: Vec<pb::InlineSpan>,
     /// Stack length of the wrapper element; an unconsumed caption is emitted
     /// on its own when that wrapper closes.
@@ -758,8 +769,8 @@ struct Driver<'a, R: BufRead> {
     units: HashMap<String, pb::XbrlUnit>,
     /// Repairs made to the input, when the caller opted in to them.
     repairs: Option<RepairTally>,
-    /// Current 1-based page in a paged `DocLang` / `.dclx` parse.
-    doclang_page: Option<u32>,
+    /// Pages and boxes of a `DocLang` / `.dclx` parse.
+    geometry: Geometry,
 }
 
 /// Marker an `io::Error` carries when the byte cap tripped.
@@ -794,6 +805,11 @@ fn convert_error(error: &quick_xml::Error, input: &InputStats) -> ParseError {
         // sequence. All of them are the caller's input being wrong.
         other => ParseError::Malformed(other.to_string()),
     }
+}
+
+/// Whether a reference stands for a blank. An unresolved one does not.
+fn is_blank(resolved: Option<&str>) -> bool {
+    resolved.is_some_and(|text| text.trim().is_empty())
 }
 
 /// Resolve a reference that is safe to resolve.

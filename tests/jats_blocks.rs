@@ -8,8 +8,9 @@ mod common;
 use common::text_items;
 use grpc_xml::document::v1 as doc;
 use grpc_xml::document_fold::{DocumentFold, integrity_errors};
-use grpc_xml::parse::{InputStats, ParseConfig};
+use grpc_xml::parse::{InputStats, ParseConfig, ParseError};
 use grpc_xml::proto::v1 as pb;
+use grpc_xml::sniff::Dialect;
 use pb::XmlItemLabel as Label;
 use pb::XmlItemLabel::{Caption, Footnote, ListItem, Paragraph, Reference, SectionHeader, Text};
 
@@ -491,4 +492,69 @@ fn other_titles_labels_and_attributions_are_texts() {
         ]
     );
     assert_eq!(warnings(&events), Vec::<&str>::new());
+}
+
+#[tokio::test]
+async fn an_article_that_breaks_off_delivers_what_was_read_to_its_end() {
+    let client = common::client().await;
+    for (body, expected) in [
+        (
+            "<fig-group><caption><p>c</p></caption>",
+            vec![(Caption, "c")],
+        ),
+        ("<sec><label>1</label>", vec![(SectionHeader, "1")]),
+        (
+            "<sec><label>1</label><title>unfin",
+            vec![(SectionHeader, "1")],
+        ),
+        (
+            "<fig><graphic xlink:href=\"a.png\"/><caption><p>c</p></caption>",
+            vec![(Label::Picture, "a.png"), (Caption, "c")],
+        ),
+        // The text of an open element is not whole.
+        ("<p>a</p><p>b", vec![(Paragraph, "a")]),
+    ] {
+        let document =
+            format!("<article xmlns:xlink=\"http://www.w3.org/1999/xlink\"><body>{body}");
+        let mut options = common::options();
+        options.dialect = pb::XmlDialect::Jats as i32;
+        let (events, error) = common::parse_cut_off(&client, &document, options).await;
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{body}");
+        let items: Vec<_> = text_items(&events)
+            .into_iter()
+            .map(|item| (item.label(), item.text.as_str()))
+            .collect();
+        assert_eq!(items, expected, "{body}");
+    }
+}
+
+/// Every try waits for as long as the server waits for a client, with the
+/// parse slot taken.
+#[test]
+fn nothing_held_back_is_tried_on_a_client_that_has_gone() {
+    let xml = "<article xmlns:xlink=\"http://www.w3.org/1999/xlink\"><body><sec><label>1</label>\
+               <fig><graphic xlink:href=\"a.png\"/><caption><p>c</p></caption><table-wrap><table>\
+               <tr><td>x</td></tr></table></table-wrap></fig></sec></body></article>";
+    let config = ParseConfig {
+        dialect: Some(Dialect::Jats),
+        ..ParseConfig::default()
+    };
+    let parse = |taken: usize| {
+        let mut tries = 0;
+        let ended = grpc_xml::parse::parse(
+            std::io::Cursor::new(xml.as_bytes()),
+            &config,
+            &InputStats::with_limit(1024 * 1024),
+            &mut |_| {
+                tries += 1;
+                tries <= taken
+            },
+        );
+        (tries, ended.err())
+    };
+    let (all, ended) = parse(usize::MAX);
+    assert_eq!(ended, None);
+    for taken in 0..all {
+        assert_eq!(parse(taken), (taken + 1, Some(ParseError::ConsumerGone)));
+    }
 }

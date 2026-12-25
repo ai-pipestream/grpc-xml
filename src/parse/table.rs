@@ -71,7 +71,11 @@ impl<R: BufRead> Driver<'_, R> {
 
     pub(super) fn begin_table(&mut self, attrs: &Attrs) -> Result<(), ParseError> {
         let table_ref = format!("t{}", self.counts.tables + 1);
-        let caption = self.pending_caption.take().map(|c| c.text);
+        let (caption, caption_bbox) = self
+            .pending_caption
+            .take()
+            .map(|c| (c.text, c.bbox))
+            .unzip();
         let start = pb::TableStart {
             index: self.next_index(),
             table_ref: table_ref.clone(),
@@ -79,6 +83,8 @@ impl<R: BufRead> Driver<'_, R> {
             path: self.path(),
             element_id: attrs.get("id").map(str::to_owned),
             source: Some(self.source.clone()),
+            caption_bbox: caption_bbox.flatten(),
+            caption_page_no: None,
         };
         self.table = Some(Table {
             depth: self.stack.len(),

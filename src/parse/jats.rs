@@ -19,6 +19,8 @@ pub(super) struct Lead {
     pub(super) spans: Vec<pb::InlineSpan>,
     /// Stack index of the block, other than a section, that this heads.
     pub(super) heads: Option<usize>,
+    /// The number as the item it is when its heading never comes to its end.
+    pub(super) number: Option<Box<pb::TextItem>>,
 }
 
 impl<R: BufRead> Driver<'_, R> {
@@ -52,12 +54,17 @@ impl<R: BufRead> Driver<'_, R> {
         if spec.level.is_none() {
             spec.level = Some(self.section_level(heads));
         }
-        let (text, spans) = self
-            .pending_label
-            .take()
-            .map(|label| (label.text + " ", label.spans))
+        let number = self.pending_label.take().map(Box::new);
+        let (text, spans) = number
+            .as_ref()
+            .map(|label| (format!("{} ", label.text), label.spans.clone()))
             .unwrap_or_default();
-        Lead { text, spans, heads }
+        Lead {
+            text,
+            spans,
+            heads,
+            number,
+        }
     }
 
     /// Before the element `local` opens: a number that was read is of no use

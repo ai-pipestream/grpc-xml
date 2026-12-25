@@ -31,7 +31,8 @@ impl<R: BufRead> Driver<'_, R> {
     /// document was mapped with, for the process counters.
     pub(super) fn run(&mut self) -> Result<Dialect, ParseError> {
         self.read_prolog()?;
-        self.content_loop()?;
+        self.content_loop()
+            .inspect_err(|error| self.deliver_held_back(error))?;
         self.read_epilog()?;
         self.emit_status()?;
         Ok(self.dialect)
@@ -140,9 +141,6 @@ impl<R: BufRead> Driver<'_, R> {
                         language: attrs.get("lang").map(str::to_owned),
                     };
                     self.send(pb::parse_xml_response::Event::Info(info))?;
-                    if self.doclang_page == Some(1) {
-                        self.emit_doclang_page(1)?;
-                    }
                     return Ok(());
                 }
             }
@@ -262,6 +260,9 @@ impl<R: BufRead> Driver<'_, R> {
             self.push_frame(local, qname);
             return Ok(());
         }
+        if self.is_doclang() {
+            self.doclang_start(local, attrs)?;
+        }
         // A capture flattens everything under it into one string. Structural
         // rules still do not fire inside one — a paragraph does not sprout a
         // nested paragraph — but the inline vocabulary does, so emphasis,
@@ -359,17 +360,7 @@ impl<R: BufRead> Driver<'_, R> {
                 self.push_frame(local, qname);
                 self.begin_table(attrs)?;
             }
-            Action::PageBreak => {
-                self.flush_pending_caption()?;
-                let next = if let Some(current) = self.doclang_page {
-                    current.saturating_add(1)
-                } else {
-                    self.emit_doclang_page(1)?;
-                    2
-                };
-                self.emit_doclang_page(next)?;
-                self.skip_subtree(local, qname)?;
-            }
+            Action::PageBreak => self.doclang_page_break(local, qname)?,
             Action::Caption => {
                 self.push_frame(local, qname);
                 self.begin_capture(
@@ -412,7 +403,7 @@ impl<R: BufRead> Driver<'_, R> {
         spec: &dialect::AttrText,
     ) -> Result<(), ParseError> {
         self.push_frame(local, qname);
-        if self.dialect == Dialect::Doclang && spec.label == pb::XmlItemLabel::Picture {
+        if self.is_doclang() && spec.label == pb::XmlItemLabel::Picture {
             // A DocLang caption precedes its float; no table follows
             // to take it, so it is emitted now, ahead of the picture,
             // rather than when the enclosing element closes.
@@ -423,6 +414,9 @@ impl<R: BufRead> Driver<'_, R> {
             (!text.is_empty())
                 .then(|| self.text_item(spec.label, &spec.role, text, namespace, qname, attrs))
         });
+        if self.is_doclang() {
+            return self.doclang_picture(local, (namespace, qname, attrs), item);
+        }
         // A picture inside a JATS `fig` waits for `</fig>` so
         // `alt-text` that follows the graphic can still land on it.
         let held = spec.label == pb::XmlItemLabel::Picture
@@ -479,19 +473,7 @@ impl<R: BufRead> Driver<'_, R> {
             self.stack.pop();
             return Ok(self.stack.is_empty());
         }
-        if self
-            .figures
-            .last()
-            .is_some_and(|figure| figure.depth == depth)
-        {
-            self.flush_pending_figure()?;
-        }
-        self.flush_label()?;
-        if let Some(pending) = self.pending_caption.as_ref()
-            && depth == pending.wrapper_depth
-        {
-            self.flush_pending_caption()?;
-        }
+        self.settle(depth)?;
         // The end tag has been read, so the position is one past it.
         self.flush_own_text(self.xml.buffer_position(), true)?;
         self.stack.pop();
@@ -530,6 +512,7 @@ impl<R: BufRead> Driver<'_, R> {
             return;
         }
         if !text.trim().is_empty() {
+            self.end_picture_head();
             let element = self.stack.last().map_or("document", |f| f.qname.as_str());
             self.warn(
                 pb::WarningCode::UnmappedElement,
@@ -594,6 +577,7 @@ impl<R: BufRead> Driver<'_, R> {
             return;
         }
         self.append_own_text(&text, false);
+        self.end_picture_head_at(&text);
     }
 
     // -------------------------------------------------------------- own text
@@ -701,7 +685,7 @@ impl<R: BufRead> Driver<'_, R> {
             element_id,
             attributes,
             source: Some(self.source.clone()),
-            // No pages and no boxes in a single XML document.
+            // Only an element with a mapping of its own states a box.
             bbox: None,
             page_no: None,
             // Inline markup is not a run of this item: under the generic
@@ -746,6 +730,7 @@ impl<R: BufRead> Driver<'_, R> {
             text: lead.text,
             lead_spans: lead.spans,
             heads: lead.heads,
+            number: lead.number,
             path: self.path(),
             element_id: attrs.get("id").map(str::to_owned),
             element_name: qname.to_owned(),
@@ -755,6 +740,7 @@ impl<R: BufRead> Driver<'_, R> {
             byte_start: self.event_start,
             from_cdata: false,
             attributes: self.reportable_attributes(attrs),
+            corners: None,
             spans: Vec::new(),
             list,
             kind,
@@ -881,6 +867,11 @@ impl<R: BufRead> Driver<'_, R> {
             return Ok(());
         };
         let (text, positions) = collapse_positions(&capture.text);
+        // Read before a blank item is dropped, so that what is wrong with its
+        // locations is still said.
+        let bbox = capture
+            .corners
+            .and_then(|corners| self.finish_box(&corners));
         if text.is_empty() {
             return Ok(());
         }
@@ -911,6 +902,7 @@ impl<R: BufRead> Driver<'_, R> {
                 byte_start: capture.byte_start,
                 byte_end,
                 from_cdata: capture.from_cdata,
+                bbox,
                 spans,
                 wrapper_depth: capture.depth.saturating_sub(1),
             });
@@ -927,9 +919,7 @@ impl<R: BufRead> Driver<'_, R> {
             element_id: capture.element_id,
             attributes: capture.attributes,
             source: Some(self.source.clone()),
-            // A single XML document has no pages and no boxes; the archive
-            // driver is the only one in this service with geometry to state.
-            bbox: None,
+            bbox,
             page_no: None,
             spans,
             element_name: capture.element_name,
@@ -956,41 +946,6 @@ impl<R: BufRead> Driver<'_, R> {
         self.send(pb::parse_xml_response::Event::TextItem(item))
     }
 
-    pub(super) fn flush_pending_caption(&mut self) -> Result<(), ParseError> {
-        let Some(pending) = self.pending_caption.take() else {
-            return Ok(());
-        };
-        let item = pb::TextItem {
-            index: self.next_index(),
-            label: pb::XmlItemLabel::Caption as i32,
-            role: String::new(),
-            text: pending.text,
-            level: None,
-            ordinal: None,
-            path: pending.path,
-            element_id: pending.element_id,
-            attributes: Vec::new(),
-            source: Some(self.source.clone()),
-            // A single XML document has no pages and no boxes; the archive
-            // driver is the only one in this service with geometry to state.
-            bbox: None,
-            page_no: None,
-            spans: pending.spans,
-            element_name: pending.element_name,
-            namespace: pending.namespace,
-            byte_start: Some(pending.byte_start),
-            byte_end: Some(pending.byte_end),
-            from_cdata: pending.from_cdata,
-            // A caption is never a list item.
-            list_depth: None,
-            enumerated: false,
-            words: Vec::new(),
-            alt_text: None,
-        };
-        self.counts.text_items += 1;
-        self.send(pb::parse_xml_response::Event::TextItem(item))
-    }
-
     // -------------------------------------------------------------- machinery
 
     /// Drop an element and everything under it, and say so on the trailer.
@@ -1006,25 +961,30 @@ impl<R: BufRead> Driver<'_, R> {
             pb::WarningCode::UnmappedElement,
             &format!("<{qname}> has no mapping and its subtree was skipped"),
         );
-        self.consume_subtree()
+        self.consume_subtree().map(|_| ())
     }
 
     /// Consume the current element's subtree, from just after its start tag
-    /// through its matching end tag.
-    pub(super) fn consume_subtree(&mut self) -> Result<(), ParseError> {
+    /// through its matching end tag. True when there was an element or text
+    /// in it.
+    pub(super) fn consume_subtree(&mut self) -> Result<bool, ParseError> {
         let mut depth = 1usize;
+        let mut held = false;
         loop {
             match self.next_step()? {
                 Step::Start { .. } => {
                     depth += 1;
+                    held = true;
                     self.counts.elements_visited += 1;
                 }
                 Step::End => {
                     depth -= 1;
                     if depth == 0 {
-                        return Ok(());
+                        return Ok(held);
                     }
                 }
+                Step::Text(text) | Step::CData(text) => held |= !text.trim().is_empty(),
+                Step::GeneralRef { resolved, .. } => held |= !super::is_blank(resolved.as_deref()),
                 Step::Eof => {
                     return Err(ParseError::Truncated(
                         "input ended inside a skipped element".to_owned(),
@@ -1284,27 +1244,24 @@ impl<R: BufRead> Driver<'_, R> {
         super::record_warning(&mut self.warnings, code, message);
     }
 
-    pub(super) fn emit_doclang_page(&mut self, page_no: u32) -> Result<(), ParseError> {
-        self.doclang_page = Some(page_no);
-        self.counts.pages += 1;
-        self.send(pb::parse_xml_response::Event::Page(pb::Page {
-            page_no,
-            width: None,
-            height: None,
-            unit: String::new(),
-            member: None,
-            source: Some(self.source.clone()),
-        }))
-    }
-
     pub(super) fn send(
         &mut self,
         mut event: pb::parse_xml_response::Event,
     ) -> Result<(), ParseError> {
-        if let pb::parse_xml_response::Event::TextItem(item) = &mut event
-            && item.page_no.is_none()
+        if self.is_doclang()
+            && !matches!(event, pb::parse_xml_response::Event::Info(_))
+            && self.before_event(&event)?
         {
-            item.page_no = self.doclang_page;
+            return self.hold(event);
+        }
+        match &mut event {
+            pb::parse_xml_response::Event::TextItem(item) if item.page_no.is_none() => {
+                item.page_no = self.geometry.page();
+            }
+            pb::parse_xml_response::Event::TableStart(table) if table.caption.is_some() => {
+                table.caption_page_no = self.geometry.page();
+            }
+            _ => {}
         }
         if (self.emit)(pb::ParseXmlResponse { event: Some(event) }) {
             Ok(())
@@ -1314,6 +1271,7 @@ impl<R: BufRead> Driver<'_, R> {
     }
 
     pub(super) fn emit_status(&mut self) -> Result<(), ParseError> {
+        self.announce_doclang_page()?;
         if let Some(repaired) = self.repairs.as_ref().map(super::RepairTally::count)
             && repaired > 0
         {

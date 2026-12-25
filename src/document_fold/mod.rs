@@ -27,10 +27,10 @@
 //!   the whole nesting model, and it is why this fold builds no section
 //!   `GroupItem`s: filler groups exist to patch skipped heading levels, and
 //!   our levels come straight from the parser.
-//! - **Provenance honesty.** An item carries `prov` when the source states
-//!   coordinates, which among these dialects means the hOCR pages of a
-//!   Google Books export and nothing else. The single-document dialects have
-//!   no pages and no boxes, so their items carry none. Source locators — the
+//! - **Provenance honesty.** An item carries a page and a box when the source
+//!   states them, which the hOCR pages of a Google Books export and the
+//!   `location` elements of `DocLang` do. The other dialects have neither,
+//!   and their items claim neither. Source locators — the
 //!   positional path, the element id, the source's own role vocabulary, the
 //!   ordinal — ride on each item's typed `XmlSource`, beside its collector
 //!   stamp, where they are data rather than a fabricated coordinate. No item
@@ -45,6 +45,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod dimensions;
 mod headings;
 mod integrity;
 
@@ -768,6 +769,10 @@ impl DocumentFold {
         self.source_meta.xml = Some(doc::XmlDocumentMeta {
             dialect: Some(model.to_owned()),
             root_namespace: (!info.root_namespace.is_empty()).then(|| info.root_namespace.clone()),
+            doctype_name: info.doctype_name.clone(),
+            public_id: info.public_id.clone(),
+            system_id: info.system_id.clone(),
+            encoding: info.encoding.clone(),
         });
         // The body stands for the root element, so its locator names it.
         if !info.root_local_name.is_empty() {
@@ -786,7 +791,7 @@ impl DocumentFold {
 
     // ------------------------------------------------------------------ pages
 
-    /// Register one page of an archive dialect.
+    /// Register one page of an archive or of a `DocLang` document.
     ///
     /// `Document.pages` had no writer in this crate, and neither did
     /// `ProvenanceItem`, even though a Google Books export is the one input
@@ -877,9 +882,8 @@ impl DocumentFold {
                 parent: Some(reference(&parent)),
                 content_layer: layer as i32,
                 label: doc_label(label) as i32,
-                // Provenance only where the source has coordinates. The
-                // single-document dialects have no pages and no boxes, and
-                // an invented one would outlive the honesty of this comment.
+                // A page and a box only where the source has them: an
+                // invented one would outlive the honesty of this comment.
                 prov: provenance(item),
                 orig: item.text.clone(),
                 text: item.text.clone(),
@@ -1163,6 +1167,7 @@ impl DocumentFold {
                 .map(|p| {
                     vec![doc::ProvenanceItem {
                         page_no: int(p),
+                        bbox: item.bbox.as_ref().map(box_of),
                         ..doc::ProvenanceItem::default()
                     }]
                 })
@@ -1204,6 +1209,8 @@ impl DocumentFold {
                 // the closest true locator for it.
                 path: start.path.clone(),
                 source: start.source.clone(),
+                bbox: start.caption_bbox,
+                page_no: start.caption_page_no,
                 ..pb::TextItem::default()
             });
             captions.push(reference(&caption_ref));
@@ -1432,54 +1439,6 @@ impl DocumentFold {
         data.num_rows = int_from_usize(data.grid.len());
     }
 
-    /// Fold a fact's segment and scenario axes into a key-value graph.
-    ///
-    /// `GraphData` models exactly this and had no writer here. Each axis is
-    /// a KEY cell linked to the VALUE cell holding its member, so a reader
-    /// gets the dimension pairs rather than a rendering of them. Returns the
-    /// item's self ref, for the fact row's context cell to point at.
-    fn push_dimensions(&mut self, fact: &pb::Fact) -> Option<String> {
-        let dimensions = fact.context.as_ref().map(|c| c.dimensions.as_slice())?;
-        if dimensions.is_empty() {
-            return None;
-        }
-        let self_ref = format!("#/key_value_items/{}", self.document.key_value_items.len());
-        let parent = self.current_parent();
-        let mut cells = Vec::with_capacity(dimensions.len() * 2);
-        let mut links = Vec::with_capacity(dimensions.len());
-        for (n, dimension) in dimensions.iter().enumerate() {
-            let key_id = int_from_usize(n * 2);
-            let value_id = key_id + 1;
-            let member = dimension
-                .member
-                .clone()
-                .or_else(|| dimension.typed_value.clone())
-                .unwrap_or_default();
-            cells.push(graph_cell(
-                doc::GraphCellLabel::Key,
-                key_id,
-                &dimension.dimension,
-            ));
-            cells.push(graph_cell(doc::GraphCellLabel::Value, value_id, &member));
-            links.push(doc::GraphLink {
-                label: doc::GraphLinkLabel::ToValue as i32,
-                source_cell_id: key_id,
-                target_cell_id: value_id,
-            });
-        }
-        self.document.key_value_items.push(doc::KeyValueItem {
-            self_ref: self_ref.clone(),
-            parent: Some(reference(&parent)),
-            content_layer: doc::ContentLayer::Body as i32,
-            label: doc::DocItemLabel::KeyValueRegion as i32,
-            graph: Some(doc::GraphData { cells, links }),
-            source: vec![self.source_of(fact.source.as_ref())],
-            ..doc::KeyValueItem::default()
-        });
-        self.link_child(&parent, &self_ref);
-        Some(self_ref)
-    }
-
     /// Fold one XBRL footnote as a `FOOTNOTE` item.
     ///
     /// A footnote is the narrative a filer attached to a number, so it is
@@ -1648,11 +1607,9 @@ impl DocumentFold {
 ///
 /// A source is located in whatever space it actually has, which is what
 /// `ProvenanceItem`'s several coordinate slots are for. The archive dialects
-/// have a page and a box: hOCR states it in image pixels with the origin at
-/// the top left, which is what `COORD_ORIGIN_TOPLEFT` means, and the unit is
-/// on the page. The single-document dialects have no page and no box, but
-/// they do have the byte range their element occupies, and a byte range is a
-/// real coordinate rather than a fabricated one. Either way the character
+/// have a page and a box, and so does a `DocLang` document; the unit is on the
+/// page. A single document also has the byte range its element occupies, and a
+/// byte range is a real coordinate rather than a fabricated one. Either way the character
 /// span covers the whole item, because both bound the item rather than any
 /// part of it.
 fn provenance(item: &pb::TextItem) -> Vec<doc::ProvenanceItem> {
@@ -1660,17 +1617,19 @@ fn provenance(item: &pb::TextItem) -> Vec<doc::ProvenanceItem> {
         start: 0,
         end: int_from_usize(item.text.chars().count()),
     });
+    let byte_range =
+        (item.byte_start.zip(item.byte_end)).map(|(start, end)| doc::ByteSpan { start, end });
     if let (Some(bbox), Some(page_no)) = (item.bbox.as_ref(), item.page_no) {
-        // The line's own box first, covering the whole item, then one entry
-        // per word the source boxed. `prov` is repeated precisely so an item
-        // can be located at more than one grain, and a word box is the only
-        // thing in hOCR that says where *inside* a line a word is: a
-        // consumer highlighting a search hit on the page scan needs the
-        // word, and the line cannot give it.
+        // The item's own box first, then one entry per word the source
+        // boxed. `prov` is repeated precisely so an item can be located at
+        // more than one grain, and a word box is the only thing in hOCR that
+        // says where *inside* a line a word is: a consumer highlighting a
+        // search hit on the page scan needs the word.
         let mut prov = Vec::with_capacity(1 + item.words.len());
         prov.push(doc::ProvenanceItem {
             page_no: int(page_no),
             bbox: Some(box_of(bbox)),
+            byte_range,
             charspan,
             ..doc::ProvenanceItem::default()
         });
@@ -1690,10 +1649,10 @@ fn provenance(item: &pb::TextItem) -> Vec<doc::ProvenanceItem> {
         }));
         return prov;
     }
-    if let (Some(start), Some(end)) = (item.byte_start, item.byte_end) {
+    if byte_range.is_some() {
         return vec![doc::ProvenanceItem {
             page_no: item.page_no.map_or(0, int),
-            byte_range: Some(doc::ByteSpan { start, end }),
+            byte_range,
             charspan,
             ..doc::ProvenanceItem::default()
         }];
@@ -1709,9 +1668,8 @@ fn provenance(item: &pb::TextItem) -> Vec<doc::ProvenanceItem> {
         .unwrap_or_default()
 }
 
-/// One wire box as the Document plane's own. hOCR states coordinates in
-/// image pixels with the origin at the top left, which is what
-/// `COORD_ORIGIN_TOPLEFT` means; the unit is on the page.
+/// One wire box as the Document plane's own. hOCR and `DocLang` both count
+/// from the top left; the unit is on the page.
 fn box_of(bbox: &pb::BoundingBox) -> doc::BoundingBox {
     doc::BoundingBox {
         l: bbox.left,
@@ -2249,18 +2207,6 @@ fn unit_text(fact: &pb::Fact) -> String {
         );
     }
     unit.id.clone()
-}
-
-/// One cell of a key-value graph.
-fn graph_cell(label: doc::GraphCellLabel, cell_id: i32, text: &str) -> doc::GraphCell {
-    doc::GraphCell {
-        label: label as i32,
-        cell_id,
-        text: text.to_owned(),
-        orig: text.to_owned(),
-        prov: None,
-        item_ref: None,
-    }
 }
 
 /// A cell value holding a boolean.

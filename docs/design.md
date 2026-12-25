@@ -76,7 +76,7 @@ The mapping follows the document model, not a 1:1 XML clone:
 | JATS | title, authors, abstract, sections, paragraphs, tables, refs |
 | USPTO | title, inventors, abstract, claims (numbered), description, drawings as placeholder pictures |
 | XBRL | fact table(s): concept, context, unit, value; taxonomy labels when provided |
-| DocLang | already-close-to-Document; mostly a typed decode |
+| DocLang | already-close-to-Document; mostly a typed decode, with the page and the box of each item that states them |
 | DCLX | the zip's root `document.xml`, mapped exactly as DocLang; images stay compressed |
 | METS_GBS | one text item per hOCR `ocr_line`, pages in manifest order, `x_wconf` as source confidence, per-line and per-word boxes, the `structMap` as the outline and the `dmdSec` as the catalogue record; no pixels |
 | GENERIC | one paragraph per run of an element's own text, `role` = the element's local name; one paragraph of rendered `name="value"` attributes for an element with attributes and no text; a root-level `title` as the title |
@@ -143,6 +143,22 @@ with that box, `COORD_ORIGIN_TOPLEFT` (which is how hOCR writes coordinates)
 and a `charspan` covering the whole item, since a line's box bounds the line
 rather than any part of it.
 
+**DocLang pages and boxes.** An item opens with four `location` elements,
+left, top, right and bottom, or with eight, the corners of a quadrilateral,
+of which the upright box around them is kept. They are in steps of a grid laid over the page, 512 by
+512 unless `default_resolution` in the head says otherwise. A `location`
+with a `resolution` of its own is counted on the page's grid. The document
+does not state how large the page really is, so the `page` event gives the
+grid as the extent and `unit = "grid"`. In a `.dclx` whose page image was
+read (which `emit_document` asks for) the page is as large as its image, and
+its boxes are turned into pixels with it. A location may lie outside its
+page, and is passed on as it is. The first page is announced with the first thing that needs it: the
+first item of an archive with pages, the first `location` or `page_break`
+of a plain document. Items a plain document put before that are out already
+and name no page. What the head sends, such as its title, waits until the head
+has stated the grid and a page, or is over, and follows the page. A document with neither has no pages and claims none.
+Anything but four or eight numbers makes no box and one `MALFORMED_VALUE` warning.
+
 **Word boxes.** hOCR marks each word inside a line with its own box and its
 own `x_wconf` (`ocrx_word`), and those boxes are the only thing in the
 format that says where *inside* a line a word is: a consumer highlighting a
@@ -158,19 +174,20 @@ which is what `prov` being repeated is for: the line entry's `charspan`
 covers the item, each word entry's `charspan` is the word, and the pairing
 of that span with that box is the whole content of the entry.
 
-The single-document dialects have no page and no box, and they do have the
-byte range their element occupies: `TextItem.byte_start` / `byte_end` name
-the first byte of the start tag and the byte past the end tag, and they fold
-into `ProvenanceItem.byte_range` with `page_no` left at zero, which is the
-truth about a document with no pages. Offsets count bytes of the UTF-8 the
-parser consumed, which is the source itself for a UTF-8 document and its
-decoded form for any other, so a document in another encoding gives a
-faithful position in the decoded stream rather than a wrong one in the
-source. An item whose text came from an attribute (a `graphic/@href`) claims
-no range: its text is not a run of source bytes, and the element's own range
-would name bytes the text is not in. The archive dialects claim none either:
-their items come from many member documents, so an offset into the uploaded
-payload would name a byte in a different file.
+The other single-document dialects have no page and no box, and all of them
+have the byte range their element occupies: `TextItem.byte_start` /
+`byte_end` name the first byte of the start tag and the byte past the end
+tag, and they fold into `ProvenanceItem.byte_range`, beside the box where
+there is one, with `page_no` left at zero in a document with no pages.
+Offsets count bytes of the UTF-8 the parser consumed, which is the source
+itself for a UTF-8 document and its decoded form for any other, so a
+document in another encoding gives a faithful position in the decoded stream
+rather than a wrong one in the source. An item whose text came from an
+attribute (a `graphic/@href`) claims no range: its text is not a run of
+source bytes, and the element's own range would name bytes the text is not
+in. The archive dialects claim none either: their items come from many
+member documents, so an offset into the uploaded payload would name a byte
+in a different file.
 
 **Structured metadata** (`emit_source_metadata`). A `meta_item` event folds
 into whatever the Document schema has a field for: a publication date
@@ -247,8 +264,9 @@ mimetype is derived from: `requested`, `root-namespace`, `public-id`,
 `root-element`, `archive-magic` or `generic-fallback`. `name`
 = `XmlInfo.title` when the dialect exposed one, otherwise the first `TITLE`
 item's text (none of the four dialects currently fill `XmlInfo.title`, so
-in practice it is the title item). Dialect and root namespace go on
-`source_meta.xml` (`XmlDocumentMeta`), and the root element's path
+in practice it is the title item). Dialect, root namespace, the DOCTYPE's
+name, public and system identifier and the encoding of the XML declaration go
+on `source_meta.xml` (`XmlDocumentMeta`), and the root element's path
 (`/article`) on the body group's `XmlSource`. Root meta is
 **first-writer-wins** in the coordinator's merge, so treat those as a hint; the per-item
 `CollectorSource.model` carries the dialect authoritatively.
@@ -307,16 +325,17 @@ picture arena whose `image` holds only a reference: no bytes, no size, no
 dpi. An XML picture is a reference, never pixels. The text such an event
 carries is never prose: every dialect lifts it from an attribute (the JATS
 `xlink:href`, the USPTO drawing `file`, the DocLang `uri`), so it is a
-reference and it is `ImageRef.uri`, verbatim, with a mimetype read from
-its extension (`application/octet-stream` when the extension names none).
-A picture that names nothing has no `image`. The path, role and element id
-ride on the picture's `XmlSource` like any item's.
-`captions` stays empty: a figure's real caption reaches the fold as its own
-`CAPTION` event. A JATS figure's unambiguous `alt-text` rides on the
-picture event as `TextItem.alt_text` and folds onto `PictureItem.meta`:
-`description` (the Docling slot) and `alt_text` (the schema's accessibility
-slot). Figure-level text wins; a single direct graphic is the fallback.
-Several alternatives or several renditions leave both slots empty.
+reference and it is `ImageRef.uri`, verbatim, with a mimetype read from its
+extension (`application/octet-stream` when the extension names none). A
+picture that names nothing has no `image`; a DocLang one that says where it
+is still becomes a picture, with an empty text and its box. The path, role
+and element id ride on the picture's `XmlSource` like any item's. `captions`
+stays empty: a figure's real caption reaches the fold as its own `CAPTION`
+event. A JATS figure's unambiguous `alt-text` rides on the picture event as
+`TextItem.alt_text` and folds onto `PictureItem.meta`: `description` (the
+Docling slot) and `alt_text` (the schema's accessibility slot). Figure-level
+text wins; a single direct graphic is the fallback. Several alternatives or
+several renditions leave both slots empty.
 
 **Tables.** `table_start` opens one, each `table_row` becomes a grid row,
 `table_end` finalizes `num_rows`/`num_cols` and appends the `TableItem`.
@@ -455,7 +474,8 @@ the `xs:decimal` form and a double only for the `xs:double` form with an
 exponent, `decimals` and `precision` as numbers (`INF` is the floating
 point infinity, not a marker), and `sign` and `nil` as booleans. A fact's
 segment and scenario axes become a `KeyValueItem` with real `GraphData`,
-one KEY cell per axis linked to the VALUE cell holding its member, and the
+one KEY cell per axis linked to the VALUE cell holding its member, both saying
+in `xbrl_context_part` whether they stand in the segment or the scenario, and the
 fact row's `context` cell points at it. An XBRL footnote is narrative a
 filer attached to a number, so it folds as a `FOOTNOTE` item whose
 `XmlSource` names the facts it annotates (`annotates`, the locators'
