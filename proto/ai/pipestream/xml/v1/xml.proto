@@ -633,7 +633,8 @@ message TextItem {
   // `location` elements. A DocLang box may reach past its page.
   optional BoundingBox bbox = 12;
 
-  // Page the item is on, matching a `Page.page_no`. Always set with `bbox`.
+  // Page the item is on, matching a `Page.page_no`. Always set with `bbox`,
+  // and also for an item without a box in a document that has pages.
   optional uint32 page_no = 13;
 
   // Qualified name of the source element that produced the item, as written
@@ -718,6 +719,15 @@ message TableStart {
 
   // Provenance, always set.
   CollectorSource source = 6;
+
+  // Where `caption` sits on its page, as `TextItem.bbox` says it of an item.
+  // Set for a DocLang caption that opens with `location` elements.
+  optional BoundingBox caption_bbox = 7;
+
+  // Page `caption` is on, matching a `Page.page_no`. Always set with
+  // `caption_bbox`, and also for a caption without a box in a document that
+  // has pages.
+  optional uint32 caption_page_no = 8;
 }
 
 // TableCell is one cell of a streamed table row.

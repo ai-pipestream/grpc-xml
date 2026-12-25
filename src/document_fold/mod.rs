@@ -1209,6 +1209,8 @@ impl DocumentFold {
                 // the closest true locator for it.
                 path: start.path.clone(),
                 source: start.source.clone(),
+                bbox: start.caption_bbox,
+                page_no: start.caption_page_no,
                 ..pb::TextItem::default()
             });
             captions.push(reference(&caption_ref));

@@ -902,3 +902,85 @@ async fn a_document_that_breaks_off_delivers_what_came_before() {
         assert_eq!(placed(&seen), expected, "{xml}");
     }
 }
+
+/// The caption of a table travels on the table's start, not as an item, and
+/// has a place there as every other caption does.
+#[tokio::test]
+async fn a_table_says_where_its_caption_is() {
+    let client = client().await;
+    let table = "<table><fcel/>x<nl/></table>";
+    let head = at([128, 256, 256, 512]);
+    let xml = doclang(&format!(
+        "<group><caption>{head}boxed</caption>{table}</group><page_break/>\
+         <group><caption>bare</caption>{table}</group>{table}"
+    ));
+    let starts = |events: &[pb::ParseXmlResponse]| -> Vec<_> {
+        events
+            .iter()
+            .filter_map(|event| match event.event.as_ref() {
+                Some(Event::TableStart(table)) => Some((
+                    table.caption.clone(),
+                    table.caption_page_no,
+                    corners(table.caption_bbox.as_ref()),
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+    let expected = |boxed| {
+        [
+            (Some("boxed".to_owned()), Some(1), Some(boxed)),
+            (Some("bare".to_owned()), Some(2), None),
+            (None, None, None),
+        ]
+    };
+    let grid_box = (128.0, 256.0, 256.0, 512.0);
+    let events = parse_ok(&client, &xml, with_document()).await;
+    assert_eq!(starts(&events), expected(grid_box));
+    let places: Vec<_> = document(&events)
+        .texts
+        .iter()
+        .map(|item| {
+            let [prov] = prov_of(item) else {
+                panic!("one place: {item:?}");
+            };
+            (prov.page_no, prov_corners(prov))
+        })
+        .collect();
+    assert_eq!(places, [(1, Some(grid_box)), (2, None)]);
+
+    // In pixels where the page has an image, on the wire and in the Document.
+    let image = png(1024, 2048);
+    let archive = dclx(&xml, &[("pages/1.png", &image)]);
+    let events = parse_bytes_ok(&client, &archive, with_document()).await;
+    let pixel_box = (256.0, 1024.0, 512.0, 2048.0);
+    assert_eq!(starts(&events), expected(pixel_box));
+    let first = &prov_of(&document(&events).texts[0])[0];
+    assert_eq!(prov_corners(first), Some(pixel_box));
+
+    // Broken off in the table, whose start is out by then.
+    let cut =
+        format!("<doclang version=\"0.7\"><group><caption>{head}boxed</caption><table><fcel/>");
+    let (seen, _) = common::parse_cut_off(&client, &cut, options()).await;
+    assert_eq!(starts(&seen), expected(grid_box)[..1]);
+}
+
+/// Boxes counted before the grid was known are taken back, the one of a table's
+/// caption too.
+#[tokio::test]
+async fn a_late_grid_takes_back_the_box_of_a_table_caption() {
+    let client = client().await;
+    let own = "<location value=\"1\" resolution=\"64\"/>".repeat(4);
+    let xml = doclang(&format!(
+        "<head><group><caption>{own}c</caption><table><fcel/>x<nl/></table></group>\
+         <default_resolution width=\"64\" height=\"64\"/></head>"
+    ));
+    let events = parse_ok(&client, &xml, options()).await;
+    let start = events.iter().find_map(|event| match event.event.as_ref() {
+        Some(Event::TableStart(table)) => Some(table),
+        _ => None,
+    });
+    let start = start.expect("the table is sent");
+    assert_eq!(start.caption_bbox, None);
+    assert_eq!(start.caption_page_no, Some(1));
+}
