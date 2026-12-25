@@ -786,7 +786,7 @@ impl DocumentFold {
 
     // ------------------------------------------------------------------ pages
 
-    /// Register one page of an archive dialect.
+    /// Register one page of an archive or of a `DocLang` document.
     ///
     /// `Document.pages` had no writer in this crate, and neither did
     /// `ProvenanceItem`, even though a Google Books export is the one input

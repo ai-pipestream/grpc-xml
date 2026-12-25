@@ -476,6 +476,15 @@ impl<R: BufRead> Driver<'_, R> {
             self.stack.pop();
             return Ok(self.stack.is_empty());
         }
+        self.settle(depth)?;
+        // The end tag has been read, so the position is one past it.
+        self.flush_own_text(self.xml.buffer_position(), true)?;
+        self.stack.pop();
+        Ok(self.stack.is_empty())
+    }
+
+    /// The element at `depth` is over: let out what waited for that.
+    fn settle(&mut self, depth: usize) -> Result<(), ParseError> {
         self.doclang_end(depth)?;
         if self
             .figures
@@ -490,10 +499,22 @@ impl<R: BufRead> Driver<'_, R> {
         {
             self.flush_pending_caption()?;
         }
-        // The end tag has been read, so the position is one past it.
-        self.flush_own_text(self.xml.buffer_position(), true)?;
-        self.stack.pop();
-        Ok(self.stack.is_empty())
+        Ok(())
+    }
+
+    /// The document broke off. What was read to its end but waited for an end
+    /// tag, for the grid or for a box goes out as if the open elements closed
+    /// here. The text of an element that is still open is not whole and stays
+    /// out.
+    fn deliver_held_back(&mut self) {
+        while !self.stack.is_empty() {
+            // The error that ended the parse is the one to report, not a
+            // client that has gone meanwhile.
+            if self.settle(self.stack.len()).is_err() {
+                return;
+            }
+            self.stack.pop();
+        }
     }
 
     pub(super) fn on_text(&mut self, text: &str, from_cdata: bool) {
@@ -701,7 +722,7 @@ impl<R: BufRead> Driver<'_, R> {
             element_id,
             attributes,
             source: Some(self.source.clone()),
-            // No pages and no boxes in a single XML document.
+            // Only an element with a mapping of its own states a box.
             bbox: None,
             page_no: None,
             // Inline markup is not a run of this item: under the generic
@@ -882,6 +903,9 @@ impl<R: BufRead> Driver<'_, R> {
             return Ok(());
         };
         let (text, positions) = collapse_positions(&capture.text);
+        // Read before a blank item is dropped, so that what is wrong with its
+        // locations is still said.
+        let bbox = self.finish_box(&capture.corners);
         if text.is_empty() {
             return Ok(());
         }
@@ -893,7 +917,6 @@ impl<R: BufRead> Driver<'_, R> {
         // The end tag has just been read, so the reader's position is one
         // past the last byte of the element.
         let byte_end = self.xml.buffer_position();
-        let bbox = self.finish_box(&capture.corners);
         if capture.kind == CaptureKind::AltText {
             self.record_alt_text(&text);
             return Ok(());

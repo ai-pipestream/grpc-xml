@@ -250,6 +250,32 @@ impl LiveParse {
     }
 }
 
+/// Send `document`, which breaks off, and return what was delivered before
+/// the error, and the error.
+pub async fn parse_cut_off(
+    client: &XmlParseServiceClient<Channel>,
+    document: &str,
+    options: pb::ParseOptions,
+) -> (Vec<pb::ParseXmlResponse>, tonic::Status) {
+    let LiveParse {
+        requests,
+        mut events,
+    } = {
+        let parse = LiveParse::start(client, options).await;
+        parse.send(document).await;
+        parse
+    };
+    drop(requests);
+    let mut seen = Vec::new();
+    loop {
+        match events.message().await {
+            Ok(Some(event)) => seen.push(event),
+            Ok(None) => panic!("a document that breaks off is an error"),
+            Err(error) => return (seen, error),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- selectors
 
 /// Every `TextItem` in a stream.

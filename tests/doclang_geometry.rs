@@ -275,6 +275,11 @@ async fn locations_that_are_not_four_numbers_make_no_box_and_say_so() {
             assert_eq!(items[0].2, None, "{body}");
             assert!(warned(&events, pb::WarningCode::MalformedValue), "{body}");
         }
+        // An item without a text is dropped, but not what is wrong with it.
+        let body = format!("<text>{head}</text>");
+        let events = parse_ok(&client, &doclang(&body), options()).await;
+        assert!(placed(&events).is_empty(), "{body}");
+        assert!(warned(&events, pb::WarningCode::MalformedValue), "{body}");
     }
     let events = parse_ok(
         &client,
@@ -817,22 +822,29 @@ async fn a_document_that_breaks_off_delivers_what_came_before() {
         (picture.clone(), vec!["a.png"]),
         (format!("{picture}<layer><picture>"), vec!["a.png"]),
         (format!("{title}{picture}"), vec!["t", "a.png"]),
+        // A caption that waits for a table, in the head and in the body.
+        (format!("<head><caption>{box_at}c</caption>"), vec!["c"]),
+        (format!("<group><caption>{box_at}c</caption>"), vec!["c"]),
+        (
+            format!("{title}<group><caption>{box_at}c</caption>"),
+            vec!["t", "c"],
+        ),
+        // A picture that names no image.
+        (format!("<picture>{box_at}"), vec![""]),
+        (format!("<head><picture>{box_at}"), vec![""]),
+        (
+            format!("<picture>{box_at}<caption>{box_at}c</caption><custom>"),
+            vec!["c", ""],
+        ),
+        (
+            format!("{picture}<caption>{box_at}c</caption>"),
+            vec!["a.png", "c"],
+        ),
+        // Text that is not whole is not sent.
+        (format!("<text>{box_at}a</text><text>{box_at}b"), vec!["a"]),
     ] {
-        let parse = common::LiveParse::start(&client, options()).await;
-        parse.send(&format!("<doclang version=\"0.7\">{xml}")).await;
-        let common::LiveParse {
-            requests,
-            mut events,
-        } = parse;
-        drop(requests);
-        let mut seen = Vec::new();
-        let error = loop {
-            match events.message().await {
-                Ok(Some(event)) => seen.push(event),
-                Ok(None) => panic!("a document that breaks off is an error"),
-                Err(error) => break error,
-            }
-        };
+        let document = format!("<doclang version=\"0.7\">{xml}");
+        let (seen, error) = common::parse_cut_off(&client, &document, options()).await;
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert_eq!(pages(&seen), [grid(1)]);
         let expected: Vec<_> = items
