@@ -155,8 +155,8 @@ its boxes are turned into pixels with it. A location may lie outside its
 page, and is passed on as it is. The first page is announced with the first thing that needs it: the
 first item of an archive with pages, the first `location` or `page_break`
 of a plain document. Items a plain document put before that are out already
-and name no page. What the head sends, such as its title, waits for the grid
-the head may still state, and follows the page. A document with neither has no pages and claims none.
+and name no page. What the head sends, such as its title, waits until the head
+has stated the grid and a page, or is over, and follows the page. A document with neither has no pages and claims none.
 Anything but four or eight numbers makes no box and one `MALFORMED_VALUE` warning.
 
 **Word boxes.** hOCR marks each word inside a line with its own box and its
