@@ -9,8 +9,10 @@
 //! inside — and hands each finished item to `emit` the moment its end tag is
 //! read. The generic rules are the one variation: an open element may hold
 //! the run of its own text that a child start tag interrupted, and that run
-//! goes out the moment the child begins. There is no document, no tree, and nothing that could be flushed at
-//! the end, which is what makes the batch-regression test in
+//! goes out the moment the child begins. A caption, the number of a heading,
+//! the pictures of a JATS figure and the head of a `DocLang` document wait for
+//! what they belong to, no longer than the element around them is open. There
+//! is no document and no tree, which is what makes the batch-regression test in
 //! `tests/live_stream.rs` mechanical rather than aspirational.
 //!
 //! The other half of the design is that the driver knows no dialects. Every

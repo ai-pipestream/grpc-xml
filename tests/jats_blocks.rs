@@ -492,3 +492,33 @@ fn other_titles_labels_and_attributions_are_texts() {
     );
     assert_eq!(warnings(&events), Vec::<&str>::new());
 }
+
+#[tokio::test]
+async fn an_article_that_breaks_off_delivers_what_was_read_to_its_end() {
+    let client = common::client().await;
+    for (body, expected) in [
+        (
+            "<fig-group><caption><p>c</p></caption>",
+            vec![(Caption, "c")],
+        ),
+        ("<sec><label>1</label>", vec![(SectionHeader, "1")]),
+        (
+            "<fig><graphic xlink:href=\"a.png\"/><caption><p>c</p></caption>",
+            vec![(Label::Picture, "a.png"), (Caption, "c")],
+        ),
+        // The text of an open element is not whole.
+        ("<p>a</p><p>b", vec![(Paragraph, "a")]),
+    ] {
+        let document =
+            format!("<article xmlns:xlink=\"http://www.w3.org/1999/xlink\"><body>{body}");
+        let mut options = common::options();
+        options.dialect = pb::XmlDialect::Jats as i32;
+        let (events, error) = common::parse_cut_off(&client, &document, options).await;
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{body}");
+        let items: Vec<_> = text_items(&events)
+            .into_iter()
+            .map(|item| (item.label(), item.text.as_str()))
+            .collect();
+        assert_eq!(items, expected, "{body}");
+    }
+}

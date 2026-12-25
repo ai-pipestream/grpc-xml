@@ -241,17 +241,6 @@ impl<R: BufRead> Driver<'_, R> {
         self.announce_doclang_page()
     }
 
-    /// The document broke off: let out what still waited for the grid or for
-    /// a box. The error is the one to report, not a client that has gone
-    /// meanwhile.
-    pub(super) fn deliver_held_back(&mut self) {
-        // The pictures first: in the head they join what waits there, behind
-        // what came before them.
-        let _ = self
-            .send_held_pictures()
-            .and_then(|()| self.end_doclang_head());
-    }
-
     /// What has to happen before an event goes out. Items of open pictures
     /// that wait for their boxes were numbered before it, so they go first,
     /// with the box read so far. An event of the head that goes out after a
