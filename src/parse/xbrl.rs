@@ -165,6 +165,11 @@ impl<R: BufRead> Driver<'_, R> {
             match self.next_step()? {
                 Step::Start { local, attrs, .. } => {
                     depth += 1;
+                    if in_typed_member(&path) {
+                        text.push(' ');
+                        path.push(local);
+                        continue;
+                    }
                     text.clear();
                     match local.as_str() {
                         "identifier" => {
@@ -188,6 +193,10 @@ impl<R: BufRead> Driver<'_, R> {
                         return Ok(context);
                     }
                     let closing = path.pop().unwrap_or_default();
+                    if in_typed_member(&path) {
+                        text.push(' ');
+                        continue;
+                    }
                     let value = collapse(&text);
                     text.clear();
                     match closing.as_str() {
@@ -474,4 +483,11 @@ impl<R: BufRead> Driver<'_, R> {
             }
         }
     }
+}
+
+/// Whether the elements in `path` lead into a typed dimension. What stands
+/// there is its value, whatever the elements are called, and their texts add
+/// up as words of their own.
+fn in_typed_member(path: &[String]) -> bool {
+    path.iter().any(|open| open == "typedMember")
 }
