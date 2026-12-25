@@ -814,8 +814,9 @@ message XbrlDimension {
   // Qualified name of the member, for an explicit dimension.
   optional string member = 2;
 
-  // Serialized content of a typed dimension, when the dimension is typed
-  // rather than explicit.
+  // Value of a typed dimension, when the dimension is typed rather than
+  // explicit: the text of the element in `typedMember`, and the texts of its
+  // parts, separated by spaces, when it has parts.
   optional string typed_value = 3;
 
   // True when the dimension came from `scenario`, false when from `segment`.

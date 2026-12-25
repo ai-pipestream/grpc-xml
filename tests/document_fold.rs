@@ -1717,7 +1717,7 @@ fn a_document_that_declares_nothing_about_itself_carries_no_metadata() {
         Some(doc::DocumentMeta {
             xml: Some(doc::XmlDocumentMeta {
                 dialect: Some("jats".to_owned()),
-                root_namespace: None,
+                ..doc::XmlDocumentMeta::default()
             }),
             ..doc::DocumentMeta::default()
         }),

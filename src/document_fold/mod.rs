@@ -45,6 +45,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod dimensions;
 mod headings;
 mod integrity;
 
@@ -768,6 +769,10 @@ impl DocumentFold {
         self.source_meta.xml = Some(doc::XmlDocumentMeta {
             dialect: Some(model.to_owned()),
             root_namespace: (!info.root_namespace.is_empty()).then(|| info.root_namespace.clone()),
+            doctype_name: info.doctype_name.clone(),
+            public_id: info.public_id.clone(),
+            system_id: info.system_id.clone(),
+            encoding: info.encoding.clone(),
         });
         // The body stands for the root element, so its locator names it.
         if !info.root_local_name.is_empty() {
@@ -1430,54 +1435,6 @@ impl DocumentFold {
         data.table_cells.extend(cells.iter().cloned());
         data.grid.push(doc::TableRow { cells });
         data.num_rows = int_from_usize(data.grid.len());
-    }
-
-    /// Fold a fact's segment and scenario axes into a key-value graph.
-    ///
-    /// `GraphData` models exactly this and had no writer here. Each axis is
-    /// a KEY cell linked to the VALUE cell holding its member, so a reader
-    /// gets the dimension pairs rather than a rendering of them. Returns the
-    /// item's self ref, for the fact row's context cell to point at.
-    fn push_dimensions(&mut self, fact: &pb::Fact) -> Option<String> {
-        let dimensions = fact.context.as_ref().map(|c| c.dimensions.as_slice())?;
-        if dimensions.is_empty() {
-            return None;
-        }
-        let self_ref = format!("#/key_value_items/{}", self.document.key_value_items.len());
-        let parent = self.current_parent();
-        let mut cells = Vec::with_capacity(dimensions.len() * 2);
-        let mut links = Vec::with_capacity(dimensions.len());
-        for (n, dimension) in dimensions.iter().enumerate() {
-            let key_id = int_from_usize(n * 2);
-            let value_id = key_id + 1;
-            let member = dimension
-                .member
-                .clone()
-                .or_else(|| dimension.typed_value.clone())
-                .unwrap_or_default();
-            cells.push(graph_cell(
-                doc::GraphCellLabel::Key,
-                key_id,
-                &dimension.dimension,
-            ));
-            cells.push(graph_cell(doc::GraphCellLabel::Value, value_id, &member));
-            links.push(doc::GraphLink {
-                label: doc::GraphLinkLabel::ToValue as i32,
-                source_cell_id: key_id,
-                target_cell_id: value_id,
-            });
-        }
-        self.document.key_value_items.push(doc::KeyValueItem {
-            self_ref: self_ref.clone(),
-            parent: Some(reference(&parent)),
-            content_layer: doc::ContentLayer::Body as i32,
-            label: doc::DocItemLabel::KeyValueRegion as i32,
-            graph: Some(doc::GraphData { cells, links }),
-            source: vec![self.source_of(fact.source.as_ref())],
-            ..doc::KeyValueItem::default()
-        });
-        self.link_child(&parent, &self_ref);
-        Some(self_ref)
     }
 
     /// Fold one XBRL footnote as a `FOOTNOTE` item.
@@ -2248,18 +2205,6 @@ fn unit_text(fact: &pb::Fact) -> String {
         );
     }
     unit.id.clone()
-}
-
-/// One cell of a key-value graph.
-fn graph_cell(label: doc::GraphCellLabel, cell_id: i32, text: &str) -> doc::GraphCell {
-    doc::GraphCell {
-        label: label as i32,
-        cell_id,
-        text: text.to_owned(),
-        orig: text.to_owned(),
-        prov: None,
-        item_ref: None,
-    }
 }
 
 /// A cell value holding a boolean.

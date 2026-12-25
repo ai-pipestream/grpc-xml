@@ -264,8 +264,9 @@ mimetype is derived from: `requested`, `root-namespace`, `public-id`,
 `root-element`, `archive-magic` or `generic-fallback`. `name`
 = `XmlInfo.title` when the dialect exposed one, otherwise the first `TITLE`
 item's text (none of the four dialects currently fill `XmlInfo.title`, so
-in practice it is the title item). Dialect and root namespace go on
-`source_meta.xml` (`XmlDocumentMeta`), and the root element's path
+in practice it is the title item). Dialect, root namespace, the DOCTYPE's
+name, public and system identifier and the encoding of the XML declaration go
+on `source_meta.xml` (`XmlDocumentMeta`), and the root element's path
 (`/article`) on the body group's `XmlSource`. Root meta is
 **first-writer-wins** in the coordinator's merge, so treat those as a hint; the per-item
 `CollectorSource.model` carries the dialect authoritatively.
@@ -473,7 +474,8 @@ the `xs:decimal` form and a double only for the `xs:double` form with an
 exponent, `decimals` and `precision` as numbers (`INF` is the floating
 point infinity, not a marker), and `sign` and `nil` as booleans. A fact's
 segment and scenario axes become a `KeyValueItem` with real `GraphData`,
-one KEY cell per axis linked to the VALUE cell holding its member, and the
+one KEY cell per axis linked to the VALUE cell holding its member, both saying
+in `xbrl_context_part` whether they stand in the segment or the scenario, and the
 fact row's `context` cell points at it. An XBRL footnote is narrative a
 filer attached to a number, so it folds as a `FOOTNOTE` item whose
 `XmlSource` names the facts it annotates (`annotates`, the locators'
